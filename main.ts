@@ -17,22 +17,33 @@ import { LlmJudge } from './annotation-server/src/highlight/llm-provider.ts';
 import { Platform } from './annotation-server/src/platform.ts';
 import { connectModels, initialModels } from './models.ts';
 
-export async function start(env: NodeJS.ProcessEnv) {
+export function loadServiceConfig(env: NodeJS.ProcessEnv) {
   const port = Number(env.PORT ?? 8787);
   const local = 'http://127.0.0.1:' + port;
   const annotation = loadAnnotations({
     OAUTH_CALLBACK_URL: local + '/api/auth/github/callback', HIGHLIGHT_MODEL: env.MODEL,
     ...env, PORT: String(port),
   });
+  const agentEnv: NodeJS.ProcessEnv = { SUMMARY_MODEL: env.MODEL, ...env };
+  for (const key of ['API_KEY', 'ALLOWED_ORIGINS', 'RATE_LIMIT_MAX', 'RATE_LIMIT_WINDOW_MS',
+    'CONCURRENCY_LIMIT', 'QUEUE_LIMIT', 'QUEUE_WAIT_MS', 'BODY_LIMIT_BYTES', 'BODY_TIMEOUT_MS']) {
+    const value = env['AGENT_' + key];
+    if (value !== undefined) agentEnv[key] = value;
+  }
   const agent = loadAgent({
-    SUMMARY_MODEL: env.MODEL, ...env, ANNOTATION_API_BASE: local, ANNOTATION_API_KEY: annotation.apiKey,
+    ...agentEnv, ANNOTATION_API_BASE: local, ANNOTATION_API_KEY: annotation.apiKey,
     SCRATCH_DIR: join(annotation.dataDir, 'assistant-workspace'),
     SUMMARY_CACHE_DIR: env.SUMMARY_CACHE_DIR ?? join(annotation.dataDir, 'summaries'),
   }, true);
-  await mkdir(join(annotation.dataDir, 'runtime'), { recursive: true, mode: 0o700 });
   const adminIds = new Set((env.ADMIN_GITHUB_IDS ?? '213062039').split(',').map(Number));
   if (![...adminIds].every(id => Number.isSafeInteger(id) && id > 0)) throw new Error('ADMIN_GITHUB_IDS 无效。');
   if (annotation.devAuthBypass && adminIds.has(1)) throw new Error('开发登录不能授予管理权限。');
+  return { port, local, annotation, agent, adminIds };
+}
+
+export async function start(env: NodeJS.ProcessEnv) {
+  const { port, local, annotation, agent, adminIds } = loadServiceConfig(env);
+  await mkdir(join(annotation.dataDir, 'runtime'), { recursive: true, mode: 0o700 });
   const store = new AnnotationStore(annotation.dataDir);
   const wiki = new WikiIndex(agent.searchIndexUrl, agent.indexRefreshMs, agent.siteBase);
   const index = new PageTextIndex(annotation.searchIndexUrl, annotation.indexRefreshMs);

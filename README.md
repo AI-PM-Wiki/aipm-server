@@ -46,6 +46,8 @@ npm test
 
 宿主机的 `data/` 目录需要允许容器内的 `node` 用户读写。配置文件默认使用 `.env`，可用 `AIPM_ENV_FILE` 指定路径。运行 `docker compose up -d --build`。容器端口只映射到宿主机回环地址。反向代理使用 `127.0.0.1:8787`，为助手保留 SSE 流式响应，禁用响应缓冲。启用代理 IP 识别时，按实际网桥网关设置 `TRUSTED_PROXY_IPS`，并由可信代理覆盖客户端 IP 请求头。
 
+问答、总结与相关内容接口可使用 `AGENT_` 前缀单独配置 `API_KEY`、`ALLOWED_ORIGINS`、`RATE_LIMIT_MAX`、`RATE_LIMIT_WINDOW_MS`、`CONCURRENCY_LIMIT`、`QUEUE_LIMIT`、`QUEUE_WAIT_MS`、`BODY_LIMIT_BYTES` 和 `BODY_TIMEOUT_MS`。未单独设置时沿用同名基础配置。批注接口及服务内部的批注读取使用基础配置。迁移两套服务时请保留各自的访问限制。包含图片的问答请求建议保留 4 MiB 的请求体空间。
+
 ### 数据迁移
 
 1. 记录当前生效的模型、服务地址、预算、OAuth 回调、代理与可信来源。停止批注写入，等待存储刷新，备份原批注数据目录和总结缓存卷。

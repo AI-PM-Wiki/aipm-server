@@ -10,6 +10,8 @@ RUN npm run typecheck && npm test
 RUN npm --prefix agent-server prune --omit=dev && npm --prefix annotation-server prune --omit=dev && npm --prefix bridge prune --omit=dev
 
 FROM node:24-slim
+ARG VERSION
+LABEL org.opencontainers.image.revision=$VERSION
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 DATA_DIR=/app/data TMPDIR=/app/data/runtime
 WORKDIR /app
 COPY --from=build /app/package.json /app/*.ts ./
