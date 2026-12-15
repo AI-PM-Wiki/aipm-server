@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { loadConfig as loadAgent } from '../agent-server/src/config.ts';
+import { loadConfig as loadAnnotations } from '../annotation-server/src/config.ts';
 import { Platform, type PlatformSeed } from '../annotation-server/src/platform.ts';
 import { start } from '../main.ts';
+import { connectModels } from '../models.ts';
 
 const env = process.env;
 const baseUrl = env.AIPM_REAL_MODEL_BASE_URL;
@@ -41,7 +44,26 @@ test('真实模型与隔离数据目录的配置、权限、引文、总结、�
   const revision = platform.publicConfig().providers[0]!.revision;
   const highlightNamespace = (await platform.resolve('highlight', {})).cacheNamespace;
   assert.equal((await platform.testModel({ ...reference, timeoutMs: 24000 }, true)).timeoutMs, 24000);
-  assert.equal((await platform.testModel({ ...provider, timeoutMs: 32000 }, true)).timeoutMs, 32000);
+  const prices = { billing: 'site', inputCostPerMtok: 2, outputCostPerMtok: 8, timeoutMs: 32000 };
+  const saved = await platform.testModel({ ...reference, ...prices }, true);
+  assert.equal(saved.inputCostPerMtok, 2);
+  assert.equal(saved.outputCostPerMtok, 8);
+  const draft = { ...provider, ...prices, providerId: 'draft' };
+  const selected = await platform.testModel(draft, true);
+  assert.equal(selected.timeoutMs, 32000);
+  assert.ok('personal' in selected && !selected.personal);
+  const connections = await connectModels(platform, loadAgent(config, true), loadAnnotations(config));
+  try {
+    await connections.test(selected);
+    const [call] = platform.adminConfig().calls;
+    assert.ok(call && call.ok && call.feature === 'test' && !call.personal);
+    assert.equal(call.usageStatus, 'reported');
+    assert.ok(call.inputTokens > 0);
+    assert.equal(call.costUsd, (call.inputTokens * 2 + call.outputTokens * 8) / 1_000_000);
+    assert.equal(call.reservedUsd, 0);
+  } finally {
+    connections.close();
+  }
   await assert.rejects(platform.testModel({ ...reference, timeoutMs: 0 }, true), { code: 'invalid_config' });
   admin.limits.concurrency = 1;
   admin.features.summary.views = { brief: reference, reading: reference, mindmap: reference };
@@ -76,6 +98,7 @@ test('真实模型与隔离数据目录的配置、权限、引文、总结、�
     assert.equal((await get('/api/me/annotations')).status, 401);
     assert.equal((await post('/api/auth/dev', {})).status, 404);
     assert.equal((await post('/api/models/test', reference)).status, 403);
+    assert.equal((await post('/api/models/test', draft)).status, 403);
     assert.equal((await post('/api/models/test', provider)).status, 200);
     assert.equal((await get(path, { 'x-aipm-summary': '%' })).status, 400);
     const blocks = [
@@ -139,6 +162,12 @@ test('真实模型与隔离数据目录的配置、权限、引文、总结、�
   limits.limits.dailyBudgetUsd = 0.000001;
   await changed.update(limits, 'system');
   assert.equal(changed.publicConfig().providers[0]!.revision, revision);
+  const limited = await connectModels(changed, loadAgent(config, true), loadAnnotations(config));
+  try {
+    await assert.rejects(limited.test(selected), { status: 429 });
+  } finally {
+    limited.close();
+  }
   changed.close();
   const restarted = await start(config);
   try {
@@ -151,7 +180,8 @@ test('真实模型与隔离数据目录的配置、权限、引文、总结、�
   const next = new Platform(options);
   const report = next.adminConfig();
   assert.equal(report.version, 3);
-  assert.equal(report.calls.filter(c => c.feature === 'test' && c.ok).length, 1);
+  assert.equal(report.calls.filter(c => c.feature === 'test' && c.ok && !c.personal).length, 1);
+  assert.equal(report.calls.filter(c => c.feature === 'test' && c.ok && c.personal).length, 1);
   assert.equal(report.calls.filter(c => c.feature === 'highlight' && !c.cached).length, 1);
   assert.equal(report.calls.filter(c => c.feature === 'summary' && !c.cached).length, 2);
   assert.ok(report.calls.some(c => c.personal && c.ok));

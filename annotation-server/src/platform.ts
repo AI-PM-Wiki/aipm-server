@@ -43,9 +43,15 @@ const editSchema = configSchema.extend({
 });
 const personalSchema = z.object({ protocol: z.enum(['openai', 'anthropic']), baseUrl, apiKey, model }).strict();
 const choiceSchema = z.union([z.object({ providerId: id, model }).strict(), personalSchema]);
-const adminTestSchema = z.union([
+const siteTest = reference.extend({
+  billing: z.literal('site'), inputCostPerMtok: amount, outputCostPerMtok: amount,
+  timeoutMs: providerSchema.shape.timeoutMs,
+});
+const testSchema = z.union([
+  personalSchema,
   reference.extend({ timeoutMs: providerSchema.shape.timeoutMs.optional() }),
-  personalSchema.extend({ timeoutMs: providerSchema.shape.timeoutMs.optional() }),
+  siteTest,
+  siteTest.extend(personalSchema.shape),
 ]);
 export type ProviderInput = z.infer<typeof providerSchema>;
 export type ScorerInput = ProviderInput & { protocol: 'jev'; model: string };
@@ -59,10 +65,15 @@ export type ResolvedModel = {
   inputCostPerMtok: number; outputCostPerMtok: number; timeoutMs: number;
   personal: boolean; cacheNamespace: string;
 };
+type Pricing = Pick<ResolvedModel, 'providerId' | 'model' | 'personal' | 'inputCostPerMtok' | 'outputCostPerMtok'>;
+export type UsageStatus = 'unsent' | 'rejected' | 'unknown' | 'reported';
 export type ModelUsage = {
-  ok: boolean; cached?: boolean; inputTokens?: number; outputTokens?: number; firstTokenMs?: number;
+  ok: boolean; usageStatus: UsageStatus; inputTokens?: number; outputTokens?: number; firstTokenMs?: number;
   costUsd?: number; errorCode?: string;
 };
+const saveCall = `INSERT INTO calls (at, feature, providerId, model, personal, durationMs, firstTokenMs,
+  ok, cached, inputTokens, outputTokens, costUsd, errorCode, usageStatus, reservedUsd)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
 
 export class PlatformError extends Error {
   readonly status: number;
@@ -171,7 +182,6 @@ export class Platform {
   readonly #key: Buffer;
   #config: Config;
   #active = 0;
-  #reserved = 0;
   readonly #requests: number[] = [];
 
   constructor({ dataDir, seed, encryptionKey }: PlatformOptions) {
@@ -197,10 +207,14 @@ export class Platform {
         at TEXT NOT NULL, feature TEXT NOT NULL, providerId TEXT NOT NULL, model TEXT NOT NULL,
         personal INTEGER NOT NULL, durationMs INTEGER NOT NULL, firstTokenMs INTEGER,
         ok INTEGER NOT NULL, cached INTEGER NOT NULL, inputTokens INTEGER NOT NULL,
-        outputTokens INTEGER NOT NULL, costUsd REAL NOT NULL, errorCode TEXT
+        outputTokens INTEGER NOT NULL, costUsd REAL NOT NULL, errorCode TEXT,
+        usageStatus TEXT NOT NULL DEFAULT 'legacy', reservedUsd REAL NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS call_time ON calls(at);
     `);
+    const columns = new Set(this.#db.prepare('PRAGMA table_info(calls)').all().map(column => column.name));
+    if (!columns.has('usageStatus')) this.#db.exec("ALTER TABLE calls ADD COLUMN usageStatus TEXT NOT NULL DEFAULT 'legacy'");
+    if (!columns.has('reservedUsd')) this.#db.exec('ALTER TABLE calls ADD COLUMN reservedUsd REAL NOT NULL DEFAULT 0');
     const stored = this.#db.prepare('SELECT version,payload FROM settings WHERE id=1').get();
     if (stored) {
       const data = z.object({ iv: z.string(), tag: z.string(), body: z.string() }).parse(JSON.parse(String(stored.payload)));
@@ -218,6 +232,7 @@ export class Platform {
       this.#db.prepare("INSERT INTO settings VALUES(1,1,?,'system','初始化模型配置',?)")
         .run(this.#seal(this.#config), new Date().toISOString());
     }
+    this.#db.exec("UPDATE calls SET usageStatus='unknown', errorCode='service_interrupted' WHERE usageStatus='pending'");
   }
 
   #seal(config: Config) {
@@ -259,18 +274,24 @@ export class Platform {
     const { version, providers, features, limits } = this.#config;
     const day = new Date().toISOString().slice(0, 10);
     const stats = `COUNT(*) requests, SUM(ok) successes, SUM(cached) cached, SUM(inputTokens) inputTokens,
-      SUM(outputTokens) outputTokens, SUM(costUsd) costUsd, ROUND(AVG(durationMs)) avgDurationMs,
+      SUM(outputTokens) outputTokens, SUM(costUsd) costUsd, SUM(reservedUsd) reservedUsd,
+      SUM(usageStatus='unknown' AND personal=0) unconfirmed, ROUND(AVG(durationMs)) avgDurationMs,
       ROUND(AVG(firstTokenMs)) avgFirstTokenMs`;
-    const usage = this.#db.prepare('SELECT feature,' + stats + ' FROM calls WHERE at>=? GROUP BY feature').all(day);
-    const modelUsage = this.#db.prepare('SELECT providerId,model,' + stats +
-      ' FROM calls WHERE at>=? AND personal=0 GROUP BY providerId,model').all(day);
+    const settled = " FROM calls WHERE at>=? AND usageStatus!='pending'";
+    const pending = this.#db.prepare("SELECT SUM(reservedUsd) amount FROM calls WHERE at>=? AND usageStatus='pending'").get(day);
+    const usage = this.#db.prepare('SELECT feature,' + stats + settled + ' GROUP BY feature').all(day);
+    const modelUsage = this.#db.prepare('SELECT providerId,model,' + stats + settled +
+      ' AND personal=0 GROUP BY providerId,model').all(day);
     const logs = this.#db.prepare('SELECT * FROM audit ORDER BY version DESC LIMIT 100').all();
-    const calls = this.#db.prepare('SELECT * FROM calls ORDER BY rowid DESC LIMIT 100').all()
+    const calls = this.#db.prepare("SELECT * FROM calls WHERE usageStatus!='pending' ORDER BY rowid DESC LIMIT 100").all()
       .map(r => ({ ...r, feature: String(r.feature), costUsd: Number(r.costUsd),
+        reservedUsd: Number(r.reservedUsd), usageStatus: String(r.usageStatus),
+        inputTokens: Number(r.inputTokens), outputTokens: Number(r.outputTokens), model: String(r.model),
         ok: !!r.ok, personal: !!r.personal, cached: !!r.cached }));
     return {
       version, providers: providers.map(p => mask(structuredClone(p))),
       features: structuredClone(features), limits: { ...limits }, usage, modelUsage, calls, logs,
+      pendingUsd: Number(pending?.amount),
     };
   }
 
@@ -331,21 +352,27 @@ export class Platform {
   }
 
   async testModel(body: unknown, admin: boolean): Promise<ResolvedModel | ScorerInput> {
-    const test = admin ? adminTestSchema.safeParse(body) : undefined;
-    if (test && !test.success) invalid('连接测试的模型设置或超时时间无效。');
-    const { timeoutMs, ...input } = test?.data ?? { ...selection(body), timeoutMs: undefined };
-    if ('providerId' in input) {
-      if (!admin) throw new PlatformError(403, 'forbidden', '仅管理员可以测试站点凭据。');
-      const provider = this.#config.providers.find(p => p.id === input.providerId);
-      if (provider?.protocol === 'jev' && provider.models.includes(input.model)) {
-        return { ...provider, protocol: 'jev', model: input.model, models: [input.model],
-          timeoutMs: timeoutMs ?? provider.timeoutMs };
+    const test = testSchema.safeParse(body);
+    if (!test.success) invalid('连接测试的模型设置、单价或超时时间无效。');
+    const input = test.data;
+    if (!('providerId' in input)) return this.#personal(input);
+    if (!admin) throw new PlatformError(403, 'forbidden', '仅管理员可以测试站点凭据。');
+    if ('billing' in input) {
+      const { billing, ...draft } = input;
+      if ('apiKey' in draft) {
+        await checkUrl(draft.baseUrl);
+        const cacheNamespace = createHmac('sha256', this.#key).update(JSON.stringify(draft)).digest('hex');
+        return { ...draft, personal: false, cacheNamespace };
       }
-      const saved = await this.#site(input.providerId, input.model, true);
-      return { ...saved, timeoutMs: timeoutMs ?? saved.timeoutMs };
+      return { ...await this.#site(input.providerId, input.model, true), ...draft };
     }
-    const draft = await this.#personal(input);
-    return { ...draft, timeoutMs: timeoutMs ?? draft.timeoutMs };
+    const provider = this.#config.providers.find(p => p.id === input.providerId);
+    if (provider?.protocol === 'jev' && provider.models.includes(input.model)) {
+      return { ...provider, protocol: 'jev', model: input.model, models: [input.model],
+        timeoutMs: input.timeoutMs ?? provider.timeoutMs };
+    }
+    const saved = await this.#site(input.providerId, input.model, true);
+    return { ...saved, timeoutMs: input.timeoutMs ?? saved.timeoutMs };
   }
 
   async summaryModels(headers: IncomingHttpHeaders) {
@@ -378,9 +405,9 @@ export class Platform {
   }
 
   recordCache(feature: Feature, selected: ResolvedModel) {
-    this.#db.prepare('INSERT INTO calls VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    this.#db.prepare(saveCall).run(
       new Date().toISOString(), feature, selected.providerId, selected.personal ? '个人模型' : selected.model,
-      Number(selected.personal), 0, null, 1, 1, 0, 0, 0, null);
+      Number(selected.personal), 0, null, 1, 1, 0, 0, 0, null, 'cached', 0);
   }
 
   checkRequestCapacity(count: number) {
@@ -396,7 +423,7 @@ export class Platform {
     }
   }
 
-  begin(feature: CallType, selected: Omit<ResolvedModel, 'protocol'> & { protocol: Protocol }, estimateUsd = 0) {
+  begin(feature: CallType, selected: Pricing, estimateUsd: number) {
     const limits = this.#config.limits;
     const started = Date.now();
     const day = new Date(started).toISOString().slice(0, 10);
@@ -406,30 +433,34 @@ export class Platform {
       throw new PlatformError(429, 'rate_limited', '站点模型请求繁忙，请稍后再试。');
     }
     if (!selected.personal && limits.dailyBudgetUsd > 0) {
-      const spent = Number(this.#db.prepare('SELECT SUM(costUsd) cost FROM calls WHERE at>=?').get(day)?.cost);
-      if (spent + this.#reserved >= limits.dailyBudgetUsd || spent + this.#reserved + reserve > limits.dailyBudgetUsd) {
+      const spent = Number(this.#db.prepare('SELECT SUM(costUsd + reservedUsd) cost FROM calls WHERE at>=?').get(day)?.cost);
+      if (spent >= limits.dailyBudgetUsd || spent + reserve > limits.dailyBudgetUsd) {
         throw new PlatformError(429, 'budget_exhausted', '今日模型预算不足。');
       }
     }
+    const pending = this.#db.prepare(saveCall).run(
+      new Date(started).toISOString(), feature, selected.providerId, selected.personal ? '个人模型' : selected.model,
+      Number(selected.personal), 0, null, 0, 0, 0, 0, 0, null, 'pending', reserve,
+    );
     this.#requests.push(started);
-    this.#reserved += reserve;
     this.#active++;
     let complete = false;
     return (result: ModelUsage) => {
       if (complete) return;
       complete = true;
       this.#active--;
-      this.#reserved = Math.max(0, this.#reserved - reserve);
-      const input = result.cached ? 0 : result.inputTokens ?? 0;
-      const output = result.cached ? 0 : result.outputTokens ?? 0;
-      const cost = selected.personal || result.cached ? 0 : result.costUsd ??
-        (input * selected.inputCostPerMtok + output * selected.outputCostPerMtok) / 1_000_000;
+      const input = result.inputTokens ?? 0;
+      const output = result.outputTokens ?? 0;
+      const measured = (input * selected.inputCostPerMtok + output * selected.outputCostPerMtok) / 1_000_000;
+      const cost = !selected.personal && result.usageStatus === 'reported' ? result.costUsd ?? measured : 0;
+      const held = !selected.personal && result.usageStatus === 'unknown' ? Math.max(reserve, measured) : 0;
       const error = result.errorCode && /^[a-z_]{1,48}$/.test(result.errorCode) ? result.errorCode : null;
-      this.#db.prepare('INSERT INTO calls VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
-        new Date().toISOString(), feature, selected.providerId, selected.personal ? '个人模型' : selected.model,
-        Number(selected.personal), Math.max(0, Date.now() - started), result.firstTokenMs ?? null,
-        Number(result.ok), Number(!!result.cached), input, output, cost, result.ok ? null : error,
+      const saved = this.#db.prepare(`UPDATE calls SET durationMs=?, firstTokenMs=?, ok=?, inputTokens=?,
+        outputTokens=?, costUsd=?, errorCode=?, usageStatus=?, reservedUsd=? WHERE rowid=? AND usageStatus='pending'`).run(
+        Math.max(0, Date.now() - started), result.firstTokenMs ?? null, Number(result.ok), input, output, cost,
+        result.ok ? null : error, result.usageStatus, held, pending.lastInsertRowid,
       );
+      if (!saved.changes) throw new Error('未找到待结算的模型请求。');
       this.#db.prepare('DELETE FROM calls WHERE at<?').run(new Date(started - 30 * 86400000).toISOString());
     };
   }

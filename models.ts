@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage } from 'node:http';
 import { join } from 'node:path';
-import { forward } from './bridge/index.ts';
+import { forward, RequestMeter } from './bridge/index.ts';
 import { Platform, PlatformError, summaryViews, type SummaryView, type CallType, type PlatformSeed,
   type ResolvedModel, type ScorerInput } from './annotation-server/src/platform.ts';
 import { createScorer, testScorer } from './scoring.ts';
@@ -53,17 +53,18 @@ export async function connectModels(platform: Platform, config: Config, annotati
       res.writeHead(403).end();
       return;
     }
+    const meter = new RequestMeter();
     let finish: ReturnType<Platform['begin']> | undefined;
     try {
       const { feature, model } = route;
-      const usage = await forward(req, res, model, (bytes, tokens) => {
+      await forward(req, res, model, (bytes, tokens) => {
         const estimate = (bytes * model.inputCostPerMtok + tokens * model.outputCostPerMtok) / 1_000_000;
         finish = platform.begin(feature, model, estimate);
-      });
-      finish!({ ok: true, ...usage });
+      }, meter);
+      finish!({ ok: true, ...meter });
     } catch (err) {
       const limited = err instanceof PlatformError;
-      finish?.({ ok: false, errorCode: limited ? err.code : 'model_request_failed' });
+      finish?.({ ok: false, ...meter, errorCode: limited ? err.code : 'model_request_failed' });
       if (!res.headersSent) {
         res.writeHead(limited ? err.status : 502, {'Content-Type': 'application/json'}).end(JSON.stringify({
           type: 'error', error: {type: limited ? 'rate_limit_error' : 'api_error',

@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 import { isIP } from 'node:net';
+import { RequestMeter } from './bridge/index.ts';
 import { PlatformError, type Platform, type ProviderInput } from './annotation-server/src/platform.ts';
 import { providerEndpoint, resolveProviderAddress, validateProviderUrl } from './annotation-server/src/provider-url.ts';
 import { JevJudge, buildQuestions, buildState } from './annotation-server/src/highlight/jev-provider.ts';
@@ -17,7 +18,7 @@ function safeFailure(error: JudgeError): string {
 }
 
 /** 将 TLS 连接固定在本次校验的公网地址，并保留域名用于证书验证。 */
-async function sendScore(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+async function sendScore(meter: RequestMeter, input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
   if (typeof input !== 'string' || typeof init?.body !== 'string' || !init.signal) {
     throw new Error('invalid_scoring_request');
   }
@@ -34,10 +35,12 @@ async function sendScore(input: Parameters<typeof fetch>[0], init?: RequestInit)
   });
   let incoming: IncomingMessage | undefined;
   outgoing.on('error', error => incoming?.destroy(error));
+  outgoing.once('finish', () => meter.sent());
   const ready = once(outgoing, 'response', { signal });
   outgoing.end(init.body);
   [incoming] = await ready as [IncomingMessage];
   const status = incoming.statusCode!;
+  meter.responded(status);
   if (status < 200 || status >= 300 || status === 204 || status === 205) {
     incoming.destroy();
     const after = incoming.headers['retry-after'];
@@ -61,13 +64,14 @@ export function createScorer(model: ProviderInput, platform: Platform, feature: 
   const name = model.models[0];
   const cacheNamespace = platform.providerRevision(model);
   const selected = { ...model, providerId: model.id, protocol: 'jev' as const, model: name, personal: false, cacheNamespace };
-  const scorer = new JevJudge({
-    baseUrl, apiKey: model.apiKey, model: name, inputCostPerMtok: model.inputCostPerMtok,
-    timeoutMs: model.timeoutMs, fetchImpl: sendScore,
-  });
   return {
-    name: 'jev', available: scorer.available, cacheNamespace,
+    name: 'jev', available: !!model.apiKey, cacheNamespace,
     async judge(input) {
+      const meter = new RequestMeter();
+      const scorer = new JevJudge({
+        baseUrl, apiKey: model.apiKey, model: name, inputCostPerMtok: model.inputCostPerMtok,
+        timeoutMs: model.timeoutMs, fetchImpl: (url, init) => sendScore(meter, url, init),
+      });
       const { blocks } = input.chunk;
       const estimateTokens = Buffer.byteLength(JSON.stringify({
         state: buildState(input.title, input.palette, blocks),
@@ -78,11 +82,14 @@ export function createScorer(model: ProviderInput, platform: Platform, feature: 
       try {
         finish = platform.begin(feature, selected, estimateTokens * model.inputCostPerMtok / 1_000_000);
         const result = await scorer.judge(input);
-        finish({ ok: true, ...result.usage });
+        finish({ ok: true, ...result.usage,
+          usageStatus: result.usage?.inputTokens === undefined ? meter.usageStatus : 'reported' });
         return result;
       } catch (err) {
         if (err instanceof PlatformError) throw new JudgeError(err.code, err.message);
-        finish?.({ ok: false, errorCode: err instanceof JudgeError ? err.code : 'scoring_failed' });
+        const usage = err instanceof JudgeError ? err.usage : undefined;
+        finish?.({ ok: false, ...usage, errorCode: err instanceof JudgeError ? err.code : 'scoring_failed',
+          usageStatus: usage?.inputTokens === undefined ? meter.usageStatus : 'reported' });
         throw err;
       }
     },
