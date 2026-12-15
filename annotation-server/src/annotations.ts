@@ -208,6 +208,38 @@ export function filterForScope(
   return records.filter((r) => isAuthor(r, actor));
 }
 
+function discussionKind(record: AnnotationRecord) {
+  return record.target.scope === 'page' ? 'comment' : 'annotation';
+}
+
+export function personalDiscussions(records: AnnotationRecord[], actor: Author, kind: 'annotation' | 'comment') {
+  return records.filter(record => isAuthor(record, actor) && discussionKind(record) === kind)
+    .map(({ id, page, visibility, body, target, createdAt, updatedAt, replies }) =>
+      ({ id, page, visibility, body, target, createdAt, updatedAt, replyCount: replies.length }));
+}
+
+export function personalReplies(records: AnnotationRecord[], actor: Author) {
+  return records.flatMap(record => {
+    if (!record.replies.length || !canRead(record, actor)) return [];
+    const mine = record.replies.filter(reply => isAuthor(reply, actor));
+    if (!mine.length) return [];
+    const parents = new Map(record.replies.map(reply => [reply.id, reply]));
+    const quote = record.target.selectors.find(selector => selector.type === 'TextQuoteSelector')?.exact;
+    return mine.map(({ id, body, createdAt, updatedAt, parentId }) => {
+      const parent = parentId ? parents.get(parentId) : record;
+      return {
+        id, annotationId: record.id, page: record.page, visibility: record.visibility,
+        body, createdAt, updatedAt, parentId,
+        replyTo: parent ? {
+          login: parent.author.login,
+          kind: parentId ? 'reply' : discussionKind(record),
+          excerpt: Array.from(parent.body || quote || '').slice(0, 140).join(''),
+        } : null,
+      };
+    });
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 回复合并
 // ---------------------------------------------------------------------------

@@ -65,7 +65,13 @@ npm test
 
 站点选择包含 `providerId` 和 `model`。个人选择包含 `protocol`、`baseUrl`、`model` 和 `apiKey`。编码只用于传输，反向代理应禁用以上请求头和请求正文的日志。聊天可设置 `allowSummary: false` 停用本轮总结生成。联网模式 `auto`、`always`、`off` 分别表示按需检索、主动检索、仅使用站内资料。
 
-`GET /api/me/annotations` 使用当前用户的 Bearer 会话读取本人批注。`GET /api/admin/config` 和 `POST /api/admin/config` 要求管理员会话。保存时提交读取到的 `version`，版本冲突返回 409。修改后需要重新获取公开模型目录。使用 `POST /api/models/test` 进行真实连接测试，测试站点密钥要求管理员会话。
+个人互动接口使用当前用户的 Bearer 会话，按 GitHub 数字 ID 确定作者。
+
+- `GET /api/me/annotations?kind=annotation` 返回本人针对选中文字创建的批注，包含只划线、未填写正文的记录。`kind=comment` 返回本人对整篇文章发表的评论。分类查询返回 `annotations` 数组，其中包含 `target` 和 `replyCount`。省略 `kind` 时返回两类记录及其完整回复。
+- `GET /api/me/replies` 返回本人在当前可读讨论下发表的 `replies`，包含本人在其他作者的公开讨论中发表的回复。每项提供回复 `id`、所属讨论 `annotationId`、文章路径、可见范围、正文、时间和直接回复对象 `replyTo`。上级回复被删除后 `replyTo` 为 `null`。讨论删除或转为其他作者的私有内容后，相关回复不再出现在列表中。
+- `DELETE /api/annotations/:id/replies/:replyId` 单独删除回复并保留后续回复。`DELETE /api/annotations/:id` 删除整个讨论。
+
+`GET /api/admin/config` 和 `POST /api/admin/config` 要求管理员会话。保存时提交读取到的 `version`，版本冲突返回 409。修改后需要重新获取公开模型目录。使用 `POST /api/models/test` 进行真实连接测试，测试站点密钥要求管理员会话。
 
 - `POST /api/models/discover` 传入 `protocol`、`baseUrl` 和 `apiKey`，返回模型条目和请求地址。管理员可传 `providerId` 使用站点凭据。附加 `cached: true` 可以使用近期自动获取的目录。目录查询不发起生成请求。
 - `POST /api/admin/prices` 传入 `baseUrl`、`models` 和 `priceSync` 预览价格，单独传入 `providerId` 则执行同步。`priceSync.source` 支持 `deepseek`、`openrouter`、`newapi`、`basellm`、`modelsdev`。后两者需要 `vendor`，使用 `GET /api/admin/prices/vendors?source=basellm` 或 `source=modelsdev` 查询。

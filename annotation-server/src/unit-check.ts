@@ -625,12 +625,65 @@ await test('real HTTP permission, identity, scope, idempotence and unavailable p
     assert.equal(highlightWrite.status, 201);
     assert.equal(highlightWrite.body.annotation.body, '');
     assert.equal(highlightWrite.body.annotation.style, 'highlight');
+    const highlights = await call('/api/me/annotations?kind=annotation', aliceToken);
+    assert.equal(highlights.status, 200);
+    assert.deepEqual(highlights.body.annotations.map((item: AnnotationRecord) => item.id),
+      [highlightWrite.body.annotation.id]);
+    assert.equal(highlights.body.annotations[0].body, '');
+    assert.equal(highlights.body.annotations[0].target.selectors[0].exact, '检索');
     const invalidReply = await call(`/api/annotations/${highlightWrite.body.annotation.id}`, aliceToken,
       'PATCH', { replies: [{ body: '   ' }] });
     assert.equal(invalidReply.status, 400);
     assert.equal(invalidReply.body.error, 'invalid_body');
     assert.equal((await call('/api/annotation-permits', aliceToken, 'POST',
       { ...payload, requestId: randomUUID(), target: { selectors: [] } })).status, 400);
+  });
+  await t.test('personal lists separate selections and page comments by target and owner', async () => {
+    for (const path of ['/api/me/annotations', '/api/me/annotations?kind=comment', '/api/me/replies']) {
+      assert.equal((await call(path)).status, 401);
+    }
+    for (const kind of ['', 'page', 'reply', 'comment&kind=annotation']) {
+      assert.equal((await call('/api/me/annotations?kind=' + kind, aliceToken)).status, 400);
+    }
+    const comments = await call('/api/me/annotations?kind=comment', aliceToken);
+    assert.equal(comments.status, 200);
+    assert.equal(comments.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(comments.body.annotations.map((item: AnnotationRecord) => item.visibility).sort(),
+      ['private', 'public']);
+    assert.ok(comments.body.annotations.every((item: AnnotationRecord) =>
+      item.target.scope === 'page' && !('requestId' in item) && !('replies' in item)));
+    const all = await call('/api/me/annotations', aliceToken);
+    assert.equal(all.body.annotations.length, 3);
+    assert.ok(all.body.annotations.every((item: AnnotationRecord) => Array.isArray(item.replies)));
+    for (const kind of ['comment', 'annotation']) {
+      const theirs = await call('/api/me/annotations?kind=' + kind + '&githubId=' + alice.githubId, bobToken);
+      assert.deepEqual(theirs.body.annotations, []);
+    }
+  });
+  await t.test('a reply to another reader’s highlight uses the selected text and keeps the highlight intact', async () => {
+    const selection = store.annotations.find(item => item.target.scope !== 'page' && !item.body)!;
+    const path = `/api/annotations/${selection.id}/replies`;
+    const input = { body: '如何评估检索召回率？' };
+    const permit = await call('/api/reply-permits', bobToken, 'POST', { annotationId: selection.id, ...input });
+    assert.equal(permit.status, 201);
+    const posted = await call(path, bobToken, 'POST', input, permit.body.permit);
+    assert.equal(posted.status, 201);
+    const replyId = posted.body.annotation.replies[0].id;
+    const result = await call('/api/me/replies', bobToken);
+    assert.equal(result.body.replies.length, 1);
+    const [reply] = result.body.replies;
+    assert.equal(reply.id, replyId);
+    assert.equal(reply.annotationId, selection.id);
+    assert.equal(reply.body, input.body);
+    assert.deepEqual(reply.replyTo, { kind: 'annotation', login: alice.login, excerpt: '检索' });
+    assert.deepEqual((await call('/api/me/replies', aliceToken)).body.replies, []);
+    const annotations = await call('/api/me/annotations?kind=annotation', aliceToken);
+    assert.equal(annotations.body.annotations[0].replyCount, 1);
+    assert.equal((await call(path + '/' + replyId, bobToken, 'DELETE')).status, 200);
+    assert.deepEqual((await call('/api/me/replies', bobToken)).body.replies, []);
+    const preserved = await call('/api/me/annotations?kind=annotation', aliceToken);
+    assert.equal(preserved.body.annotations[0].id, selection.id);
+    assert.equal(preserved.body.annotations[0].replyCount, 0);
   });
   await t.test('likes survive visibility changes and content transfers', async () => {
     for (const target of [{ scope: 'page', selectors: [] },
@@ -750,12 +803,35 @@ await test('real HTTP permission, identity, scope, idempotence and unavailable p
     assert.equal(added.status, 201);
     assert.equal(added.body.annotation.replies[1].parentId, replies[0]!.id);
     const thirdToken = auth.issueSession({ githubId: 99, login: 'charlie' });
+    const byBob = await call('/api/me/replies', bobToken);
+    assert.equal(byBob.status, 200);
+    assert.equal(byBob.headers.get('cache-control'), 'no-store');
+    const first = created.body.annotation.replies[0];
+    assert.deepEqual(byBob.body.replies, [{
+      id: first.id, annotationId: id, page, visibility: 'public', body: reply.body,
+      createdAt: first.createdAt, updatedAt: first.updatedAt,
+      replyTo: { kind: 'comment', login: alice.login, excerpt: created.body.annotation.body },
+    }]);
+    const byAlice = await call('/api/me/replies', aliceToken);
+    assert.equal(byAlice.body.replies.length, 1);
+    assert.equal(byAlice.body.replies[0].parentId, first.id);
+    assert.deepEqual(byAlice.body.replies[0].replyTo, { kind: 'reply', login: bob.login, excerpt: reply.body });
+    assert.deepEqual((await call('/api/me/replies?githubId=' + alice.githubId, thirdToken)).body.replies, []);
+    assert.equal((await call(`/api/annotations/${id}`, aliceToken, 'PATCH', { visibility: 'private' })).status, 200);
+    assert.deepEqual((await call('/api/me/replies', bobToken)).body.replies, []);
+    assert.equal((await call('/api/me/replies', aliceToken)).body.replies[0].visibility, 'private');
+    assert.equal((await call(`/api/annotations/${id}`, aliceToken, 'PATCH', { visibility: 'public' })).status, 200);
+    assert.deepEqual((await call('/api/me/replies', bobToken)).body.replies, byBob.body.replies);
     assert.equal((await call(`/api/annotations/${id}/replies/${replies[0]!.id}`, thirdToken, 'DELETE')).status, 403);
     const ownerDeleted = await call(`/api/annotations/${id}/replies/${added.body.annotation.replies[1].id}`, bobToken, 'DELETE');
     assert.equal(ownerDeleted.status, 403);
     assert.equal(ownerDeleted.body.error, 'reply_forbidden');
     const ownerRemoval = await call(`/api/annotations/${id}/replies/${replies[0]!.id}`, aliceToken, 'DELETE');
     assert.equal(ownerRemoval.status, 200);
+    assert.deepEqual((await call('/api/me/replies', bobToken)).body.replies, []);
+    const orphan = await call('/api/me/replies', aliceToken);
+    assert.equal(orphan.body.replies[0].replyTo, null);
+    assert.equal(orphan.body.replies[0].body, child.body);
     const selfReply = { body: 'bob deletes his own reply' };
     const selfPermit = await call('/api/reply-permits', bobToken, 'POST', { annotationId: id, ...selfReply });
     assert.equal(selfPermit.status, 201);
@@ -763,6 +839,7 @@ await test('real HTTP permission, identity, scope, idempotence and unavailable p
     assert.equal(selfCreated.status, 201);
     const selfId = selfCreated.body.annotation.replies.find((item: { body: string }) => item.body === selfReply.body).id;
     assert.equal((await call(`/api/annotations/${id}/replies/${selfId}`, bobToken, 'DELETE')).status, 200);
+    assert.deepEqual((await call('/api/me/replies', bobToken)).body.replies, []);
     const remaining = (await call(`/api/annotations/${id}`, aliceToken)).body.annotation.replies;
     assert.equal(remaining.length, 1);
     assert.equal(remaining[0].parentId, replies[0]!.id);
@@ -803,6 +880,7 @@ await test('real HTTP permission, identity, scope, idempotence and unavailable p
     assert.equal((await call(`/api/annotations/${privateId}`, moderatorToken, 'DELETE')).status, 404);
     assert.equal((await call(`/api/annotations/${publicRecord.id}`, moderatorToken, 'DELETE')).status, 200);
     assert.equal((await call(`/api/annotations/${publicRecord.id}`)).status, 404);
+    assert.deepEqual((await call('/api/me/replies', aliceToken)).body.replies, []);
   });
   await t.test('HTTP style round trips preserve each style and the omitted default', async () => {
     const invalid = { ...payload, requestId: randomUUID(), style: 'wavy' };

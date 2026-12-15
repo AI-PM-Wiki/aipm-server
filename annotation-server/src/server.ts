@@ -11,6 +11,8 @@
  *   GET    /api/auth/me                       当前用户(未登录 401)
  *   POST   /api/auth/logout                   吊销会话
  *   POST   /api/auth/dev                      仅回环 + DEV_AUTH_BYPASS 时可用,直接发 token
+ *   GET    /api/me/annotations?kind=          本人的选区批注或整篇评论
+ *   GET    /api/me/replies                    本人在可读讨论中发表的回复
  *   GET    /api/annotations?page=&scope=      scope=public 匿名可读 / scope=mine 需登录
  *   POST   /api/annotations                   需登录;body.visibility: public|private
  *   POST   /api/annotations/:id/replies       需登录;任何能读到这条批注的人都能回
@@ -57,6 +59,8 @@ import {
   normalizeSelectors,
   normalizeStyle,
   normalizeVisibility,
+  personalDiscussions,
+  personalReplies,
   removeReply,
   toClientJson as serializeAnnotation,
   toHypothesisExport,
@@ -1043,15 +1047,26 @@ export function createApp(deps: ServerDeps) {
       return;
     }
 
-    if (method === 'GET' && path === '/api/me/annotations') {
+    if (method === 'GET' && (path === '/api/me/annotations' || path === '/api/me/replies')) {
       const user = requireLogin(req, res, cors, authenticate(req, res, cors));
       if (!user) return;
       if (!limiter.tryAcquire(hashIp(clientIp(req)))) {
         sendError(req, res, 429, 'rate_limited', '请求过于频繁', cors);
         return;
       }
-      const annotations = store.annotations.filter(a => a.author.githubId === user.githubId)
-        .map(record => toClientJson(record, user));
+      if (path === '/api/me/replies') {
+        writeJson(res, 200, { replies: personalReplies(store.annotations, user) }, cors);
+        return;
+      }
+      const kinds = url.searchParams.getAll('kind');
+      const kind = kinds[0];
+      if (kinds.length > 1 || (kind !== undefined && kind !== 'annotation' && kind !== 'comment')) {
+        sendError(req, res, 400, 'invalid_kind', '请选择批注或评论。', cors);
+        return;
+      }
+      const annotations = kind === undefined
+        ? filterForScope(store.annotations, 'mine', user).map(record => toClientJson(record, user))
+        : personalDiscussions(store.annotations, user, kind);
       writeJson(res, 200, { annotations }, cors);
       return;
     }
