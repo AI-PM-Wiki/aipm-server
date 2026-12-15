@@ -41,6 +41,7 @@ import { AuthService, sanitizeReturn } from './auth.ts';
 import { canonicalPage } from './index-store.ts';
 import type { IndexLike } from './index-store.ts';
 import { PageTextIndex } from './index-store.ts';
+import { libraryAction, ReadingLibrary } from './library.ts';
 import {
   appendReply,
   applyLike,
@@ -67,6 +68,7 @@ import { LlmJudge } from './highlight/llm-provider.ts';
 import { HighlightService, normalizeJudgeBlocks, normalizePalette } from './highlight/index.ts';
 import type { HighlightRequest, HighlightModel } from './highlight/index.ts';
 import { PlatformError, type Platform, type ResolvedModel, type ScorerInput } from './platform.ts';
+import { priceVendors, quotePrices, unitPrice } from './model-pricing.ts';
 
 const CreateAnnotationSchema = z.object({
   requestId: z.string().min(8).max(128).regex(/^[A-Za-z0-9_-]+$/).optional(),
@@ -144,6 +146,8 @@ export function createApp(deps: ServerDeps) {
     ? management.adminIds.has(actor.githubId)
     : isAdmin(actor, config.adminLogins);
   const connectionTests = new SlidingWindowLimiter(6, 60_000);
+  const catalogRequests = new SlidingWindowLimiter(12, 60_000);
+  let library: ReadingLibrary | undefined;
   const limiter = new SlidingWindowLimiter(config.rateLimitMax, config.rateLimitWindowMs);
   // 每账号写入配额:批注是写入型接口,按账号计比按 IP 准(同一 NAT 后的人不互相挤)
   const writeQuota = new SlidingWindowLimiter(config.writeQuotaMax, config.writeQuotaWindowMs);
@@ -996,6 +1000,49 @@ export function createApp(deps: ServerDeps) {
       return;
     }
 
+    if (path === '/api/me/library') {
+      const user = requireLogin(req, res, cors, authenticate(req, res, cors));
+      if (!user) return;
+      if (!limiter.tryAcquire(hashIp(clientIp(req)))) {
+        sendError(req, res, 429, 'rate_limited', '请求过于频繁，请稍后重试。', cors);
+        return;
+      }
+      void (async () => {
+        if (!library) {
+          library = new ReadingLibrary(config.dataDir);
+          server.once('close', () => library?.close());
+        }
+        if (method === 'GET') {
+          writeJson(res, 200, url.searchParams.has('saved')
+            ? { saved: library.saved(user.githubId) } : { items: library.list(user.githubId) }, cors);
+          return;
+        }
+        if (method !== 'POST') {
+          sendError(req, res, 405, 'method_not_allowed', '请求方式无效。', cors);
+          return;
+        }
+        const input = await readJson(req, res, cors);
+        if (res.headersSent || res.destroyed) return;
+        const parsed = libraryAction.safeParse(input);
+        if (!parsed.success) {
+          sendError(req, res, 400, 'invalid_library_action', '阅读记录参数无效。', cors);
+          return;
+        }
+        const action = parsed.data;
+        if ((action.action === 'read' || action.action === 'save') && !index.hasPage(action.page)) {
+          sendError(req, res, 404, 'unknown_article', '未找到这篇文章。', cors);
+          return;
+        }
+        if (auth.verify(bearerToken(req))?.githubId !== user.githubId) {
+          sendError(req, res, 401, 'login_required', '请重新登录。', cors);
+          return;
+        }
+        library.apply(user.githubId, action);
+        writeJson(res, 200, { ok: true }, cors);
+      })().catch(fail);
+      return;
+    }
+
     if (method === 'GET' && path === '/api/me/annotations') {
       const user = requireLogin(req, res, cors, authenticate(req, res, cors));
       if (!user) return;
@@ -1009,12 +1056,28 @@ export function createApp(deps: ServerDeps) {
       return;
     }
 
-    if (management && (path === '/api/models' || path === '/api/models/test' || path === '/api/admin/config')) {
+    if (management && ['/api/models', '/api/models/test', '/api/models/discover', '/api/admin/config',
+        '/api/admin/prices', '/api/admin/prices/vendors'].includes(path)) {
       const actor = authenticate(req, res, cors);
       if (actor === 'rejected') return;
       const { platform } = management;
       if (path === '/api/models' && method === 'GET') {
         writeJson(res, 200, platform.publicConfig(), cors);
+        return;
+      }
+      if (path === '/api/models/discover' && method === 'POST') {
+        if (!catalogRequests.tryAcquire(hashIp(clientIp(req)))) {
+          sendError(req, res, 429, 'rate_limited', '获取模型过于频繁，请稍后重试。', cors);
+          return;
+        }
+        void (async () => {
+          const input = await readJson(req, res, cors);
+          if (input === null) return;
+          const controller = new AbortController();
+          res.once('close', () => controller.abort());
+          const catalog = await platform.discover(input, !!actor && administrator(actor), controller.signal);
+          if (!res.destroyed) writeJson(res, 200, catalog, cors);
+        })().catch(fail);
         return;
       }
       if (path === '/api/models/test' && method === 'POST') {
@@ -1036,11 +1099,35 @@ export function createApp(deps: ServerDeps) {
         })().catch(fail);
         return;
       }
-      if (path === '/api/admin/config' && (method === 'GET' || method === 'POST')) {
+      if (path.startsWith('/api/admin/') && (method === 'GET' || method === 'POST')) {
         const user = requireLogin(req, res, cors, actor);
         if (!user) return;
         if (!administrator(user)) {
           sendError(req, res, 403, 'forbidden', '此操作需要管理员权限。', cors);
+          return;
+        }
+        if (path !== '/api/admin/config') {
+          if (!catalogRequests.tryAcquire(hashIp(clientIp(req)))) {
+            sendError(req, res, 429, 'rate_limited', '查询价格过于频繁，请稍后重试。', cors);
+            return;
+          }
+          if (path === '/api/admin/prices/vendors' && method === 'GET') {
+            const source = url.searchParams.get('source') === 'basellm' ? 'basellm' : 'modelsdev';
+            void priceVendors(source).then(vendors => writeJson(res, 200, { vendors }, cors)).catch(fail);
+            return;
+          }
+          if (path === '/api/admin/prices' && method === 'POST') {
+            void (async () => {
+              const input = await readJson(req, res, cors);
+              if (input === null) return;
+              const saved = z.object({ providerId: z.string().max(64) }).strict().safeParse(input);
+              const book = saved.success ? await platform.refreshPrices(saved.data.providerId) : await quotePrices(input);
+              const effectivePrices = book.rates.map(rate => ({ model: rate.model, ...unitPrice(rate, new Date(), 0) }));
+              writeJson(res, 200, { ...book, effectivePrices }, cors);
+            })().catch(fail);
+            return;
+          }
+          sendError(req, res, 405, 'method_not_allowed', '请求方式无效。', cors);
           return;
         }
         if (method === 'GET') {

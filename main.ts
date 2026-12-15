@@ -81,6 +81,7 @@ export async function start(env: NodeJS.ProcessEnv) {
   await once(server, 'listening');
   wiki.startAutoRefresh();
   index.startAutoRefresh();
+  platform.startModelSync();
   console.log('AI-PM API listening at ' + annotation.host + ':' + port + ' (' + wiki.getStats().docCount + ' documents)');
   return async () => {
     const closed = once(server, 'close');
@@ -88,6 +89,7 @@ export async function start(env: NodeJS.ProcessEnv) {
     wiki.stop();
     index.stop();
     await closed;
+    annotations.server.emit('close');
     await Promise.all([store.flush(), highlight.flushCache()]);
     models.close();
     platform.close();

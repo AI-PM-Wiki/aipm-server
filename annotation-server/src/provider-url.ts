@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import type { RequestOptions } from 'node:https';
 import ipaddr from 'ipaddr.js';
 import { z } from 'zod';
 
@@ -29,7 +30,7 @@ export function providerEndpoint({ protocol, baseUrl }: { protocol: 'anthropic' 
   const url = validateProviderUrl(baseUrl);
   const path = url.pathname.replace(/\/+$/, '');
   const method = { openai: '/chat/completions', anthropic: '/messages', jev: '/systemone' }[protocol];
-  url.pathname = path.endsWith(method) ? path : (path.endsWith('/v1') ? path : path + '/v1') + method;
+  url.pathname = path.endsWith(method) ? path : (/\/v\d+$/.test(path) ? path : path + '/v1') + method;
   return url;
 }
 
@@ -63,4 +64,13 @@ export async function resolveProviderAddress(hostname: string, signal = AbortSig
   if (!addresses.length) throw new Error('provider_dns_empty');
   for (const item of addresses) checkAddress(item.address);
   return addresses[0]!;
+}
+
+export async function providerConnection(url: URL, signal: AbortSignal): Promise<RequestOptions> {
+  const { address, family } = await resolveProviderAddress(url.hostname, signal);
+  return {
+    agent: false, signal, family,
+    lookup: (_host, _options, cb) => cb(null, address, family),
+    servername: isIP(unbracket(url.hostname)) ? '' : url.hostname,
+  };
 }

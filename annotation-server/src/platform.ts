@@ -5,6 +5,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { resolveProviderAddress, validateProviderUrl, providerEndpoint } from './provider-url.ts';
+import { PlatformError } from './platform-error.ts';
+import { discoverModels } from './model-catalog.ts';
+import { bookSchema, manualRate, priceSettings, quotePrices, unitPrice, usageCharge,
+  type ModelRate, type PriceBook, type UnitPrice } from './model-pricing.ts';
+export { PlatformError };
 
 export const features = ['highlight', 'assistant', 'summary'] as const;
 export type Feature = typeof features[number];
@@ -19,6 +24,8 @@ const amount = z.number().min(0).max(1_000_000);
 const providerSchema = z.object({
   id, name: text.max(80), protocol: z.enum(['anthropic', 'openai', 'jev']), baseUrl, apiKey,
   enabled: z.boolean(), models: z.array(model).min(1).max(100).refine(m => new Set(m).size === m.length),
+  priceSync: priceSettings.optional(), manualPrices: z.array(manualRate).max(100).optional(),
+  autoDiscover: z.boolean().optional(),
   inputCostPerMtok: amount, outputCostPerMtok: amount, timeoutMs: z.number().int().min(1000).max(180000),
 });
 export const summaryViews = ['brief', 'reading', 'mindmap'] as const;
@@ -42,9 +49,13 @@ const editSchema = configSchema.extend({
   providers: z.array(providerSchema.extend({ apiKey: apiKey.or(z.literal('')).optional() })).max(100),
 });
 const personalSchema = z.object({ protocol: z.enum(['openai', 'anthropic']), baseUrl, apiKey, model }).strict();
+const catalogSchema = z.union([z.object({ providerId: id, cached: z.boolean().optional() }).strict(),
+  personalSchema.omit({ model: true })]);
+type Catalog = Awaited<ReturnType<typeof discoverModels>>;
 const choiceSchema = z.union([z.object({ providerId: id, model }).strict(), personalSchema]);
 const siteTest = reference.extend({
   billing: z.literal('site'), inputCostPerMtok: amount, outputCostPerMtok: amount,
+  cacheReadCostPerMtok: amount.optional(), cacheWriteCostPerMtok: amount.optional(),
   timeoutMs: providerSchema.shape.timeoutMs,
 });
 const testSchema = z.union([
@@ -64,27 +75,18 @@ export type ResolvedModel = {
   providerId: string; baseUrl: string; model: string; protocol: 'anthropic' | 'openai'; apiKey: string;
   inputCostPerMtok: number; outputCostPerMtok: number; timeoutMs: number;
   personal: boolean; cacheNamespace: string;
-};
-type Pricing = Pick<ResolvedModel, 'providerId' | 'model' | 'personal' | 'inputCostPerMtok' | 'outputCostPerMtok'>;
+  rate?: ModelRate;
+} & UnitPrice;
+type Pricing = Pick<ResolvedModel, 'providerId' | 'model' | 'personal' | 'rate'> & UnitPrice;
 export type UsageStatus = 'unsent' | 'rejected' | 'unknown' | 'reported';
 export type ModelUsage = {
   ok: boolean; usageStatus: UsageStatus; inputTokens?: number; outputTokens?: number; firstTokenMs?: number;
+  cacheReadTokens?: number; cacheWriteTokens?: number;
   costUsd?: number; errorCode?: string;
 };
 const saveCall = `INSERT INTO calls (at, feature, providerId, model, personal, durationMs, firstTokenMs,
   ok, cached, inputTokens, outputTokens, costUsd, errorCode, usageStatus, reservedUsd)
   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
-
-export class PlatformError extends Error {
-  readonly status: number;
-  readonly code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'PlatformError';
-    this.status = status;
-    this.code = code;
-  }
-}
 
 function invalid(message: string): never {
   throw new PlatformError(400, 'invalid_config', message);
@@ -97,6 +99,12 @@ function checkConfig(config: Config) {
   for (const provider of providers.values()) {
     try { validateProviderUrl(provider.baseUrl); }
     catch { invalid('模型服务需要使用公网 HTTPS 地址。'); }
+    const overrides = provider.manualPrices?.map(rate => rate.model) ?? [];
+    if (new Set(overrides).size !== overrides.length || overrides.some(name => !provider.models.includes(name))) {
+      invalid('独立单价需要与当前服务的模型一一对应。');
+    }
+    if (provider.protocol === 'jev' && (provider.priceSync || overrides.length)) invalid('Jev 使用服务单价。');
+    if (provider.protocol === 'jev' && provider.autoDiscover) invalid('Jev 不支持模型目录。');
   }
   if (config.features.assistant.views || config.features.highlight.views) invalid('只有 AI 总结支持指定视图模型。');
   const overrides = Object.values(config.features.summary.views ?? {});
@@ -143,6 +151,12 @@ function mask({ apiKey: key, ...provider }: ProviderInput) {
   return { ...provider, endpoint: providerEndpoint(provider).href, keyHint: '••••' + (key.length > 8 ? key.slice(-4) : '') };
 }
 
+function priceKey(provider: ProviderInput) {
+  return createHash('sha256').update(JSON.stringify([
+    provider.id, provider.baseUrl, provider.priceSync, provider.models,
+  ])).digest('hex');
+}
+
 function changeLog(previous: Config, next: Config) {
   const changes: string[] = [];
   for (const provider of next.providers) {
@@ -183,6 +197,13 @@ export class Platform {
   #config: Config;
   #active = 0;
   readonly #requests: number[] = [];
+  readonly #books = new Map<string, PriceBook>();
+  readonly #priceErrors = new Map<string, string>();
+  readonly #priceRequests = new Map<string, Promise<PriceBook>>();
+  readonly #catalogs = new Map<string, { data?: Catalog; at: number; error?: string }>();
+  readonly #discovering = new Map<string, Promise<Catalog>>();
+  #timer?: NodeJS.Timeout;
+  #closed = false;
 
   constructor({ dataDir, seed, encryptionKey }: PlatformOptions) {
     const dir = join(dataDir, 'platform');
@@ -211,6 +232,9 @@ export class Platform {
         usageStatus TEXT NOT NULL DEFAULT 'legacy', reservedUsd REAL NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS call_time ON calls(at);
+      CREATE TABLE IF NOT EXISTS price_books (
+        provider TEXT PRIMARY KEY, revision TEXT NOT NULL, data TEXT NOT NULL
+      );
     `);
     const columns = new Set(this.#db.prepare('PRAGMA table_info(calls)').all().map(column => column.name));
     if (!columns.has('usageStatus')) this.#db.exec("ALTER TABLE calls ADD COLUMN usageStatus TEXT NOT NULL DEFAULT 'legacy'");
@@ -223,6 +247,13 @@ export class Platform {
       const json = Buffer.concat([decipher.update(Buffer.from(data.body, 'base64')), decipher.final()]);
       this.#config = checkConfig(configSchema.parse(JSON.parse(json.toString('utf8'))));
       if (stored.version !== this.#config.version) throw new Error('模型配置版本不一致。');
+      if (stored.version === 1) {
+        for (const provider of this.#config.providers) {
+          const initial = seed.providers.find(item => item.id === provider.id && item.baseUrl === provider.baseUrl);
+          if (initial?.priceSync) provider.priceSync ??= initial.priceSync;
+          if (initial?.autoDiscover) provider.autoDiscover ??= true;
+        }
+      }
     } else {
       const config = configSchema.safeParse({
         version: 1, limits: { dailyBudgetUsd: 0, requestsPerMinute: 60, concurrency: 8 }, ...seed,
@@ -233,6 +264,13 @@ export class Platform {
         .run(this.#seal(this.#config), new Date().toISOString());
     }
     this.#db.exec("UPDATE calls SET usageStatus='unknown', errorCode='service_interrupted' WHERE usageStatus='pending'");
+    for (const provider of this.#config.providers) {
+      if (!provider.priceSync) continue;
+      const key = priceKey(provider);
+      const stored = this.#db.prepare('SELECT data FROM price_books WHERE provider=? AND revision=?')
+        .get(provider.id, key);
+      if (stored) this.#books.set(key, bookSchema.parse(JSON.parse(String(stored.data))));
+    }
   }
 
   #seal(config: Config) {
@@ -245,7 +283,112 @@ export class Platform {
   }
 
   close() {
+    this.#closed = true;
+    clearInterval(this.#timer);
     this.#db.close();
+  }
+
+  startModelSync() {
+    if (this.#timer) return;
+    const refresh = async () => {
+      for (const provider of this.#config.providers) {
+        if (this.#closed) return;
+        if (!provider.enabled) continue;
+        if (provider.autoDiscover) {
+          const previous = this.#catalogs.get(this.providerRevision(provider));
+          if (!previous || previous.error || Date.now() - previous.at >= 86_400_000) {
+            try { await this.#fetchCatalog(provider); }
+            catch (error) {
+              if (!(error instanceof PlatformError)) throw error;
+              console.warn('catalog_sync_failed', provider.id, error.code);
+            }
+          }
+        }
+        if (this.#closed || !provider.priceSync) continue;
+        const book = this.#books.get(priceKey(provider));
+        if (book && Date.now() - Date.parse(book.updatedAt) < 86_400_000) continue;
+        try { await this.refreshPrices(provider.id, false); }
+        catch (error) {
+          if (!(error instanceof PlatformError)) throw error;
+          console.warn('price_sync_failed', provider.id, error.code);
+        }
+      }
+    };
+    this.#timer = setInterval(refresh, 3_600_000);
+    this.#timer.unref();
+    void refresh();
+  }
+
+  #fetchCatalog(provider: ProviderInput): Promise<Catalog> {
+    if (provider.protocol === 'jev') invalid('此服务不支持获取模型。');
+    const key = this.providerRevision(provider);
+    const pending = this.#discovering.get(key);
+    if (pending) return pending;
+    const applicable = () => !this.#closed && this.#config.providers.some(p =>
+      p.autoDiscover && p.enabled && this.providerRevision(p) === key);
+    const task = discoverModels({ ...provider, protocol: provider.protocol }).then(data => {
+      if (applicable()) this.#catalogs.set(key, { at: Date.now(), data });
+      return data;
+    }).catch(error => {
+      if (applicable() && error instanceof PlatformError) {
+        this.#catalogs.set(key, { at: Date.now(), error: error.message });
+      }
+      throw error;
+    }).finally(() => this.#discovering.delete(key));
+    this.#discovering.set(key, task);
+    return task;
+  }
+
+  #catalogStatus(provider: ProviderInput) {
+    if (!provider.autoDiscover || !provider.enabled) return undefined;
+    const entry = this.#catalogs.get(this.providerRevision(provider));
+    if (!entry) return undefined;
+    const checkedAt = new Date(entry.at).toISOString();
+    if (!entry.data) return { checkedAt, error: entry.error };
+    const available = new Set(entry.data.models.map(m => m.id));
+    const missing = provider.models.filter(id => !available.has(id));
+    return { checkedAt, count: available.size, missing, additional: available.size - provider.models.length + missing.length };
+  }
+
+  #writeBook(provider: ProviderInput, book: PriceBook) {
+    this.#db.prepare('INSERT OR REPLACE INTO price_books VALUES(?,?,?)')
+      .run(provider.id, priceKey(provider), JSON.stringify(book));
+  }
+
+  #useBook(provider: ProviderInput, book: PriceBook) {
+    const key = priceKey(provider);
+    this.#books.set(key, book);
+    this.#priceErrors.delete(key);
+  }
+
+  async refreshPrices(id: string, force = true) {
+    const provider = this.#config.providers.find(p => p.id === id);
+    if (!provider?.priceSync) invalid('此服务尚未启用自动同步。');
+    const key = priceKey(provider);
+    const pending = this.#priceRequests.get(key);
+    if (pending) return pending;
+    const task = quotePrices(provider, force).then(book => {
+      if (this.#closed || !this.#config.providers.some(p => priceKey(p) === key)) {
+        throw new PlatformError(409, 'config_changed', '服务配置已变更，请刷新页面。');
+      }
+      if (book.missing.some(name => this.#books.get(key)?.rates.some(r => r.model === name))) {
+        throw new PlatformError(502, 'price_removed', '来源缺少已同步的模型价格，已保留上次的单价。');
+      }
+      if (!book.rates.length) throw new PlatformError(422, 'price_missing', '没有可同步的同名模型，请核对价格来源。');
+      this.#writeBook(provider, book);
+      this.#useBook(provider, book);
+      return book;
+    }).catch(error => {
+      if (error instanceof PlatformError && error.status !== 409) this.#priceErrors.set(key, error.message);
+      throw error;
+    }).finally(() => this.#priceRequests.delete(key));
+    this.#priceRequests.set(key, task);
+    return task;
+  }
+
+  #rate(provider: ProviderInput, model: string) {
+    return provider.manualPrices?.find(rate => rate.model === model) ??
+      (provider.priceSync ? this.#books.get(priceKey(provider))?.rates.find(rate => rate.model === model) : undefined);
   }
 
   get concurrency() {
@@ -289,7 +432,17 @@ export class Platform {
         inputTokens: Number(r.inputTokens), outputTokens: Number(r.outputTokens), model: String(r.model),
         ok: !!r.ok, personal: !!r.personal, cached: !!r.cached }));
     return {
-      version, providers: providers.map(p => mask(structuredClone(p))),
+      version, providers: providers.map(p => ({
+        ...mask(structuredClone(p)),
+        catalogStatus: this.#catalogStatus(p),
+        ...(p.priceSync && { priceBook: structuredClone(this.#books.get(priceKey(p))),
+          priceError: this.#priceErrors.get(priceKey(p)) }),
+        effectivePrices: p.models.map(model => {
+          const rate = this.#rate(p, model);
+          return { model, ...(rate ? unitPrice(rate, new Date(), 0) :
+            { inputCostPerMtok: p.inputCostPerMtok, outputCostPerMtok: p.outputCostPerMtok }) };
+        }),
+      })),
       features: structuredClone(features), limits: { ...limits }, usage, modelUsage, calls, logs,
       pendingUsd: Number(pending?.amount),
     };
@@ -309,17 +462,51 @@ export class Platform {
       return { ...provider, apiKey: key };
     });
     const config = checkConfig({ ...parsed.data, providers, version: current.version + 1 });
+    const books = new Map<ProviderInput, PriceBook>();
+    const previousKeys = new Set(current.providers.map(priceKey));
+    const nextKeys = new Set(providers.map(priceKey));
     for (const provider of providers) {
+      if (provider.priceSync && !previousKeys.has(priceKey(provider))) {
+        const book = await quotePrices(provider);
+        if (!book.rates.length) invalid('没有匹配的模型价格，请检查价格来源或选择手动定价。');
+        books.set(provider, book);
+      }
       if (current.providers.some(p => p.id === provider.id && p.baseUrl === provider.baseUrl &&
           p.protocol === provider.protocol && (p.enabled || !provider.enabled))) continue;
       await checkUrl(provider.baseUrl);
     }
-    const saved = this.#db.prepare(`UPDATE settings SET version=?, payload=?, actor=?, action=?, at=?
-      WHERE id=1 AND version=?`).run(
-      config.version, this.#seal(config), actor, changeLog(current, config), new Date().toISOString(), current.version,
-    );
-    if (!saved.changes) throw conflict();
+    const removed = current.providers.filter(p => p.priceSync && !nextKeys.has(priceKey(p)));
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const saved = this.#db.prepare('UPDATE settings SET version=?, payload=?, actor=?, action=?, at=? ' +
+        'WHERE id=1 AND version=?').run(
+        config.version, this.#seal(config), actor, changeLog(current, config), new Date().toISOString(), current.version,
+      );
+      if (!saved.changes) throw conflict();
+      for (const old of removed) this.#db.prepare('DELETE FROM price_books WHERE provider=?').run(old.id);
+      for (const [provider, book] of books) this.#writeBook(provider, book);
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
     this.#config = config;
+    const active = new Set(providers.filter(p => p.autoDiscover && p.enabled).map(p => this.providerRevision(p)));
+    for (const key of this.#catalogs.keys()) if (!active.has(key)) this.#catalogs.delete(key);
+    if (this.#timer) {
+      for (const provider of providers) {
+        if (!provider.enabled || !provider.autoDiscover || this.#catalogs.has(this.providerRevision(provider))) continue;
+        void this.#fetchCatalog(provider).catch(error => {
+          if (!(error instanceof PlatformError)) throw error;
+          console.warn('catalog_sync_failed', provider.id, error.code);
+        });
+      }
+    }
+    for (const old of removed) {
+      this.#books.delete(priceKey(old));
+      this.#priceErrors.delete(priceKey(old));
+    }
+    for (const [provider, book] of books) this.#useBook(provider, book);
     return this.adminConfig();
   }
 
@@ -331,9 +518,11 @@ export class Platform {
       invalid('该模型不可用，请重新选择模型。');
     }
     const revision = createHash('sha256').update(JSON.stringify([this.providerRevision(p), model])).digest('hex');
+    const rate = this.#rate(p, model);
     return {
       providerId, model, protocol: p.protocol, baseUrl: p.baseUrl, apiKey: p.apiKey, timeoutMs: p.timeoutMs,
-      inputCostPerMtok: p.inputCostPerMtok, outputCostPerMtok: p.outputCostPerMtok,
+      ...(rate ? { rate, ...unitPrice(rate, new Date(), 0) }
+        : { inputCostPerMtok: p.inputCostPerMtok, outputCostPerMtok: p.outputCostPerMtok }),
       personal: false, cacheNamespace: revision,
     };
   }
@@ -351,6 +540,32 @@ export class Platform {
     return this.#config.providers.find(p => p.enabled && p.protocol === 'jev');
   }
 
+  async discover(body: unknown, admin: boolean, signal?: AbortSignal) {
+    const parsed = catalogSchema.safeParse(body);
+    if (!parsed.success) invalid('请检查协议、API 地址和密钥。');
+    const input = parsed.data;
+    if (!('providerId' in input)) {
+      if (!admin && !features.some(key => this.#config.features[key].allowPersonal)) {
+        throw new PlatformError(403, 'personal_disabled', '本站已关闭个人模型服务。');
+      }
+      return discoverModels(input, signal);
+    }
+    if (!admin) throw new PlatformError(403, 'forbidden', '仅管理员可以使用站点凭据获取模型。');
+    const provider = this.#config.providers.find(p => p.id === input.providerId);
+    if (!provider || provider.protocol === 'jev') invalid('此服务不支持获取模型。');
+    if (provider.enabled && provider.autoDiscover) {
+      const key = this.providerRevision(provider);
+      const existing = this.#catalogs.get(key);
+      if (input.cached && existing?.data && Date.now() - existing.at < 86_400_000) return existing.data;
+      const result = await this.#fetchCatalog(provider);
+      if (!this.#config.providers.some(p => this.providerRevision(p) === key)) {
+        throw new PlatformError(409, 'config_changed', '服务配置已变更，请刷新页面。');
+      }
+      return result;
+    }
+    return discoverModels({ ...provider, protocol: provider.protocol }, signal);
+  }
+
   async testModel(body: unknown, admin: boolean): Promise<ResolvedModel | ScorerInput> {
     const test = testSchema.safeParse(body);
     if (!test.success) invalid('连接测试的模型设置、单价或超时时间无效。');
@@ -364,7 +579,8 @@ export class Platform {
         const cacheNamespace = createHmac('sha256', this.#key).update(JSON.stringify(draft)).digest('hex');
         return { ...draft, personal: false, cacheNamespace };
       }
-      return { ...await this.#site(input.providerId, input.model, true), ...draft };
+      const saved = await this.#site(input.providerId, input.model, true);
+      return { ...saved, rate: undefined, cacheReadCostPerMtok: undefined, cacheWriteCostPerMtok: undefined, ...draft };
     }
     const provider = this.#config.providers.find(p => p.id === input.providerId);
     if (provider?.protocol === 'jev' && provider.models.includes(input.model)) {
@@ -451,7 +667,8 @@ export class Platform {
       this.#active--;
       const input = result.inputTokens ?? 0;
       const output = result.outputTokens ?? 0;
-      const measured = (input * selected.inputCostPerMtok + output * selected.outputCostPerMtok) / 1_000_000;
+      const price = selected.rate ? unitPrice(selected.rate, new Date(started), input) : selected;
+      const measured = usageCharge(price, input, output, result.cacheReadTokens, result.cacheWriteTokens);
       const cost = !selected.personal && result.usageStatus === 'reported' ? result.costUsd ?? measured : 0;
       const held = !selected.personal && result.usageStatus === 'unknown' ? Math.max(reserve, measured) : 0;
       const error = result.errorCode && /^[a-z_]{1,48}$/.test(result.errorCode) ? result.errorCode : null;

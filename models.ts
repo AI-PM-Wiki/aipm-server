@@ -13,6 +13,7 @@ import { ArticleSummaryService, summaryRevision, type ArticleSummary } from './a
 import type { SummaryArticle } from './agent-server/src/search.ts';
 import { DailyBudget } from './agent-server/src/budget.ts';
 import { Semaphore } from './agent-server/src/rate-limit.ts';
+import { unitPrice } from './annotation-server/src/model-pricing.ts';
 
 export function initialModels(config: Config, annotations: HighlightConfig): PlatformSeed {
   const h = annotations.highlight;
@@ -21,9 +22,14 @@ export function initialModels(config: Config, annotations: HighlightConfig): Pla
   const configured = !!config.anthropicApiKey;
   if (configured) {
     const baseUrl = config.anthropicBaseUrl ?? 'https://api.anthropic.com';
+    const origin = new URL(baseUrl).origin;
     providers.push({
       id: 'default', name: new URL(baseUrl).hostname, baseUrl, models,
+      priceSync: origin === 'https://api.deepseek.com' ? { source: 'deepseek' }
+        : origin === 'https://openrouter.ai' ? { source: 'openrouter' }
+        : origin === 'https://api.anthropic.com' ? { source: 'basellm', vendor: 'anthropic' } : undefined,
       protocol: 'anthropic', apiKey: config.anthropicApiKey, enabled: true,
+      autoDiscover: ['https://api.deepseek.com', 'https://api.anthropic.com', 'https://openrouter.ai'].includes(origin),
       inputCostPerMtok: config.summary.inputCostPerMtok, outputCostPerMtok: config.summary.outputCostPerMtok,
       timeoutMs: Math.min(180_000, config.maxRunMs),
     });
@@ -58,7 +64,9 @@ export async function connectModels(platform: Platform, config: Config, annotati
     try {
       const { feature, model } = route;
       await forward(req, res, model, (bytes, tokens) => {
-        const estimate = (bytes * model.inputCostPerMtok + tokens * model.outputCostPerMtok) / 1_000_000;
+        const price = model.rate ? unitPrice(model.rate, new Date(), bytes) : model;
+        const inputPrice = Math.max(price.inputCostPerMtok, price.cacheWriteCostPerMtok ?? 0, price.cacheReadCostPerMtok ?? 0);
+        const estimate = (bytes * inputPrice + tokens * price.outputCostPerMtok) / 1_000_000;
         finish = platform.begin(feature, model, estimate);
       }, meter);
       finish!({ ok: true, ...meter });

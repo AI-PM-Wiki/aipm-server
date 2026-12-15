@@ -1,10 +1,9 @@
 import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { request } from 'node:https';
-import { isIP } from 'node:net';
 import { createParser } from 'eventsource-parser';
 import { z } from 'zod';
-import { resolveProviderAddress, providerEndpoint } from '../annotation-server/src/provider-url.ts';
+import { providerConnection, providerEndpoint } from '../annotation-server/src/provider-url.ts';
 import type { UsageStatus } from '../annotation-server/src/platform.ts';
 import { fromChat, fromChatStream, toChat, type MessageEvent } from './chat.ts';
 
@@ -31,12 +30,16 @@ const usage = z.object({
 const messageUsage = z.object({ usage });
 const chatUsage = z.object({ usage: z.object({
   prompt_tokens: z.number().int().nonnegative(), completion_tokens: z.number().int().nonnegative(),
+  prompt_cache_hit_tokens: z.number().int().nonnegative().nullish(),
+  prompt_tokens_details: z.object({ cached_tokens: z.number().int().nonnegative().nullish() }).nullish(),
 }).nullish() });
 
 export class RequestMeter implements Counts {
   usageStatus: UsageStatus = 'unsent';
   inputTokens = 0;
   outputTokens = 0;
+  cacheReadTokens = 0;
+  cacheWriteTokens = 0;
   firstTokenMs?: number;
   #prior: z.infer<typeof usage> = {};
 
@@ -52,8 +55,9 @@ export class RequestMeter implements Counts {
     if (raw == null) return;
     const counters = usage.parse(raw);
     this.#prior = { ...this.#prior, ...counters };
-    this.inputTokens = (this.#prior.input_tokens ?? 0) + (this.#prior.cache_read_input_tokens ?? 0)
-      + (this.#prior.cache_creation_input_tokens ?? 0);
+    this.cacheReadTokens = this.#prior.cache_read_input_tokens ?? 0;
+    this.cacheWriteTokens = this.#prior.cache_creation_input_tokens ?? 0;
+    this.inputTokens = (this.#prior.input_tokens ?? 0) + this.cacheReadTokens + this.cacheWriteTokens;
     this.outputTokens = this.#prior.output_tokens ?? 0;
     if (final && this.#prior.input_tokens !== undefined && counters.output_tokens !== undefined) {
       this.usageStatus = 'reported';
@@ -62,7 +66,11 @@ export class RequestMeter implements Counts {
 
   trackChat(raw: unknown) {
     const { usage } = chatUsage.parse(raw);
-    if (usage) this.track({ input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens }, true);
+    if (usage) {
+      const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
+      this.track({ input_tokens: usage.prompt_tokens - cached, cache_read_input_tokens: cached,
+        output_tokens: usage.completion_tokens }, true);
+    }
   }
 }
 
@@ -144,12 +152,8 @@ async function upstream(req: IncomingMessage, config: ModelConfig, signal: Abort
     const beta = req.headers['anthropic-beta'];
     if (typeof beta === 'string') headers['anthropic-beta'] = beta;
   }
-  const { address, family } = await resolveProviderAddress(url.hostname, signal);
   const outgoing = request(url, {
-    method: 'POST', agent: false, signal, headers,
-    family,
-    lookup: (_host, _options, cb) => cb(null, address, family),
-    servername: isIP(url.hostname) || url.hostname.startsWith('[') ? '' : url.hostname,
+    method: 'POST', headers, ...await providerConnection(url, signal),
   });
   let incoming: IncomingMessage | undefined;
   outgoing.on('error', error => incoming?.destroy(error));
