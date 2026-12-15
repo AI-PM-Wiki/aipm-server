@@ -26,6 +26,7 @@ import { DailyBudget } from './budget.ts';
 import { ArticleSummaryService, SummaryError } from './article-summary.ts';
 import type { ArticleSummary } from './article-summary.ts';
 import { initSseResponse, startHeartbeat, writeSseEvent } from './sse.ts';
+import { relatedReading } from './web-search.ts';
 
 /**
  * 语境条目:用户提问时正在读的东西(划选的一段原文 / 批注面板里的一条批注 /
@@ -83,11 +84,18 @@ export const ChatBodySchema = z.object({
   context: z.array(ContextItemSchema).max(CONTEXT_MAX_ITEMS).default([]),
   page: z.string().max(512).optional(),
   summaryRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  allowSummary: z.boolean().optional(),
+  webMode: z.enum(['auto', 'always', 'off']).default('auto'),
 });
 
 interface ServerDeps {
   config: Config;
   index: WikiIndex;
+  models?: {
+    assistant(req: IncomingMessage): Promise<{config: Config; close(): void}>;
+    summaries(req: IncomingMessage): Pick<ArticleSummaryService, 'get' | 'readCached'>;
+    error(err: unknown): {status: number; code: string; message: string} | null;
+  };
 }
 
 export function createApp(deps: ServerDeps) {
@@ -102,7 +110,7 @@ export function createApp(deps: ServerDeps) {
   });
   const budget = new DailyBudget(config.dailyBudgetUsd);
   // 问答工具执行期间已经持有并发名额，总结生成使用独立队列。
-  const summaries = new ArticleSummaryService(config, budget, new Semaphore(config.concurrencyLimit, {
+  const summaries = deps.models ? null : new ArticleSummaryService(config, budget, new Semaphore(config.concurrencyLimit, {
     queueLimit: config.queueLimit,
     waitMs: config.queueWaitMs,
   }));
@@ -248,7 +256,8 @@ export function createApp(deps: ServerDeps) {
     // 日预算护栏:原子预占(检查+预占同一同步步骤,消除并发竞态窗口)。
     // estimate = 单轮 agent 预算上限(MAX_BUDGET_USD),即理论最大单轮成本;
     // 执行后按已知 costUsd 结算；执行前拒绝的请求释放预占。
-    const estimate = config.maxBudgetUsd;
+    // 统一服务按供应商用量结算。独立运行时使用 Agent SDK 的预算估计。
+    const estimate = deps.models ? 0 : config.maxBudgetUsd;
     if (!budget.tryReserve(estimate)) {
       console.log(
         JSON.stringify({ ts: new Date().toISOString(), requestId, event: 'budget_exhausted', spentUsd: budget.spentUsd, reservedUsd: budget.reservedUsd }),
@@ -326,6 +335,7 @@ export function createApp(deps: ServerDeps) {
         req.destroy();
       }, config.bodyTimeoutMs);
       try {
+        req.setEncoding('utf8');
         for await (const chunk of req) {
           body += chunk;
           // 按字节判体积(UTF-16 的 body.length 会被中文 chunked 请求绕过)
@@ -403,10 +413,11 @@ export function createApp(deps: ServerDeps) {
       }
 
       const history = truncateHistory(parsed.history);
+      const selectedSummaries = parsed.allowSummary === false ? undefined : deps.models?.summaries(req) ?? summaries!;
       let summary: ArticleSummary | undefined;
       if (parsed.summaryRevision) {
         const article = proposalPage ? index.readSummaryArticle(proposalPage) : null;
-        const cached = article ? await summaries.readCached(article, parsed.summaryRevision) : null;
+        const cached = article ? await selectedSummaries?.readCached(article, parsed.summaryRevision) : null;
         if (!cached) {
           budget.release(estimate);
           sendError(req, res, 409, 'summary_stale', '文章总结已更新，请重新打开 AI 总结后继续讨论。', corsHeaders);
@@ -415,6 +426,8 @@ export function createApp(deps: ServerDeps) {
         summary = cached;
       }
 
+      const assistant = await deps.models?.assistant(req);
+      const selected = assistant?.config ?? config;
       // —— 进入 SSE 流 ——
       // corsHeadersFor 已保证仅白名单 Origin 带 ACAO,直接复用
       initSseResponse(res, { ...corsHeaders });
@@ -426,7 +439,7 @@ export function createApp(deps: ServerDeps) {
           // 客户端已断开,忽略
         }
       };
-      safeWrite('ready', { requestId, contextCount: parsed.context.length });
+      safeWrite('ready', { requestId, contextCount: parsed.context.length, model: selected.model });
       const stopHeartbeat = startHeartbeat(res);
 
       let answerChars = 0;
@@ -449,14 +462,15 @@ export function createApp(deps: ServerDeps) {
       try {
         outcome = await runAgent({
           message: parsed.message,
+          webMode: parsed.webMode,
           history,
           summary,
           context: parsed.context,
           proposalPage,
           annotationPage: annotationPageFromPath(proposalPage ?? undefined, config.siteBase),
           annotationToken,
-          summaries,
-          config,
+          summaries: selectedSummaries,
+          config: selected,
           index,
           signal: abortController.signal,
           callbacks: {
@@ -470,6 +484,8 @@ export function createApp(deps: ServerDeps) {
             onSources: (evt) => {
               sourcesCount++;
               safeWrite('sources', {
+                kind: evt.kind,
+                state: evt.state,
                 query: evt.query,
                 results: evt.results.map(({ title, url, snippet }) => ({
                   title,
@@ -478,7 +494,7 @@ export function createApp(deps: ServerDeps) {
                 })),
               });
             },
-            onStderr: (line) => log({ event: 'sdk_stderr', line: line.slice(0, 500) }),
+            onStderr: () => log({ event: 'sdk_stderr' }),
             /* 一条待确认的批注建议。这一帧只是把它摆到用户面前 —— 写入由页面在
                用户点采纳之后、用他自己的会话完成,本服务不持有任何批注凭据。 */
             onProposal: (proposal) => {
@@ -498,7 +514,8 @@ export function createApp(deps: ServerDeps) {
           runTimer = null;
         }
         stopHeartbeat();
-        budget.settle(estimate, outcome?.costUsd);
+        assistant?.close();
+        if (!deps.models) budget.settle(estimate, outcome?.costUsd);
       }
       if (outcome === null) {
         throw new Error('runAgent 未返回结果');
@@ -507,14 +524,21 @@ export function createApp(deps: ServerDeps) {
       const timedOut = abortedByTimer;
       const closedByClient = abortController.signal.aborted && !timedOut;
       if (!closedByClient) {
+        const directCost = deps.models ? {} : { costUsd: outcome.costUsd };
         if (outcome.ok) {
+          const { usage } = outcome;
           safeWrite('done', {
-            usage: outcome.usage,
-            costUsd: outcome.costUsd,
+            usage: deps.models && usage ? {
+              input_tokens: usage.input_tokens,
+              cache_read_input_tokens: usage.cache_read_input_tokens,
+              cache_creation_input_tokens: usage.cache_creation_input_tokens,
+              output_tokens: usage.output_tokens,
+            } : usage,
+            ...directCost,
             durationMs: outcome.durationMs,
             numTurns: outcome.numTurns,
           });
-          log({ event: 'done', ok: true, costUsd: outcome.costUsd, durationMs: outcome.durationMs, numTurns: outcome.numTurns, answerChars, thinkingChars, sourcesCount, proposalsCount, contextCount: parsed.context.length, dailyLeftUsd: budget.remainingUsd });
+          log({ event: 'done', ok: true, ...directCost, durationMs: outcome.durationMs, numTurns: outcome.numTurns, answerChars, thinkingChars, sourcesCount, proposalsCount, contextCount: parsed.context.length, dailyLeftUsd: deps.models ? undefined : budget.remainingUsd });
         } else if (timedOut) {
           // 墙钟超时:与客户端断连区分,给客户端明确的 error 帧
           safeWrite('error', { code: 'internal', message: '处理超时,请稍后重试' });
@@ -524,7 +548,7 @@ export function createApp(deps: ServerDeps) {
           const message = outcome.message ?? '未知错误';
           safeWrite('error', { code, message });
           // message 可能含 SDK 异常/prompt 片段,日志只留前 200 字(承诺:日志不含明文 prompt)
-          log({ event: 'error', code, message: message.slice(0, 200), costUsd: outcome.costUsd, durationMs: outcome.durationMs });
+          log({ event: 'error', code, ...directCost, durationMs: outcome.durationMs });
         }
         if (!res.writableEnded) res.end();
       } else {
@@ -570,10 +594,26 @@ export function createApp(deps: ServerDeps) {
       return;
     }
     try {
-      const summary = await summaries.get(article);
+      if (url.pathname === '/api/related') {
+        const abort = new AbortController();
+        res.once('close', () => abort.abort());
+        const report = await relatedReading(article, abort.signal);
+        if (!res.destroyed) writeJson(res, 200, report, headers);
+        return;
+      }
+      const summary = await (deps.models?.summaries(req) ?? summaries!).get(article);
       if (!res.destroyed) writeJson(res, 200, summary, headers);
     } catch (error) {
       if (res.destroyed) return;
+      const fault = deps.models?.error(error);
+      if (fault) {
+        sendError(req, res, fault.status, fault.code, fault.message, headers);
+        return;
+      }
+      if (url.pathname === '/api/related') {
+        sendError(req, res, 502, 'related_unavailable', '拓展阅读暂时不可用，请稍后重试。', headers);
+        return;
+      }
       if (error instanceof SummaryError) {
         sendError(req, res, error.status, error.code, error.message,
           { ...headers, ...(error.status === 429 ? { 'Retry-After': '86400' } : {}) });
@@ -605,7 +645,7 @@ export function createApp(deps: ServerDeps) {
       if (req.headers.origin !== undefined) {
         headers['Access-Control-Allow-Origin'] = req.headers.origin;
         headers['Access-Control-Allow-Methods'] = 'POST, GET, OPTIONS';
-        headers['Access-Control-Allow-Headers'] = 'Content-Type, X-AIPM-Annotation-Token';
+        headers['Access-Control-Allow-Headers'] = 'Content-Type, X-AIPM-Annotation-Token, X-Aipm-Assistant, X-Aipm-Summary';
         headers['Access-Control-Max-Age'] = '86400';
       }
       res.writeHead(204, headers);
@@ -627,18 +667,23 @@ export function createApp(deps: ServerDeps) {
       return;
     }
 
-    if (method === 'GET' && path === '/api/summary') {
+    if (method === 'GET' && (path === '/api/summary' || path === '/api/related')) {
       void handleSummary(req, res).catch(() => res.destroy());
       return;
     }
 
     if (method === 'POST' && path === '/api/chat') {
       void handleChat(req, res).catch((err) => {
+        const fault = deps.models?.error(err);
+        if (fault && !res.headersSent) {
+          sendError(req, res, fault.status, fault.code, fault.message, corsHeadersFor(req.headers.origin));
+          return;
+        }
         console.log(
           JSON.stringify({
             ts: new Date().toISOString(),
             event: 'handler_crash',
-            message: err instanceof Error ? err.message : String(err),
+            type: err instanceof Error ? err.name : 'unknown',
           }),
         );
         try {
