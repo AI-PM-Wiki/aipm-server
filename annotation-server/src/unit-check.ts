@@ -23,8 +23,8 @@ import { Semaphore, SemaphoreError, SlidingWindowLimiter, mapWithConcurrency } f
 import { chunkBlocks } from './highlight/blocks.ts';
 import { applyRules, dedupeKey, looksLikeCode, looksLikeNavigation } from './highlight/rules.ts';
 import { JevJudge, assembleSuggestions, buildQuestions, questionKey } from './highlight/jev-provider.ts';
-import { LlmJudge, buildUserPrompt, normalizeResults, parseJsonOutput } from './highlight/llm-provider.ts';
-import { HighlightService } from './highlight/index.ts';
+import { LlmJudge, buildUserPrompt, normalizeResults, parseJsonOutput, rankQuotes } from './highlight/llm-provider.ts';
+import { HighlightService, highlightCacheKey } from './highlight/index.ts';
 import { createApp } from './server.ts';
 
 const alice: Author = { githubId: 42, login: 'alice' };
@@ -273,11 +273,11 @@ await test('Jev questions and answer normalization', () => {
 });
 
 await test('LLM output normalization and prompt boundaries', () => {
-  const blocks = [{ id: 'b1', text }, { id: 'b2', text: '结论' }];
+  const blocks = [{ id: 'b1', text }, { id: 'b2', text: '读者应该核对实验结论。' }];
   const results = normalizeResults({ results: [
-    { id: 'b1', worth: 1.4, color: 'yellow', importance: 2.6 },
-    { id: 'b2', worth: -0.5, color: 'invalid', importance: 9 },
-    { id: 'unknown', worth: 1, color: 'green', importance: 3 },
+    { id: 'b1', quote: '向量检索', worth: 1.4, color: 'yellow', importance: 2.6 },
+    { id: 'b2', quote: '实验结论', worth: -0.5, color: 'invalid', importance: 9 },
+    { id: 'unknown', quote: '实验结论', worth: 1, color: 'green', importance: 3 },
   ] }, blocks, palette);
   assert.equal(results.length, 2);
   assert.equal(results[0]!.worth, 1);
@@ -285,19 +285,42 @@ await test('LLM output normalization and prompt boundaries', () => {
   assert.equal(results[1]!.worth, 0);
   assert.equal(results[1]!.color, null);
   assert(results.every(item => item.confidence === null));
-  assert.deepEqual(normalizeResults(null, blocks, palette), []);
-  assert.deepEqual(normalizeResults({ results: 'invalid' }, blocks, palette), []);
-  for (const output of ['{"results":[]}', '```json\n{"results":[]}\n```', '说明\n{"results":[]}\n结尾']) {
-    assert.deepEqual(parseJsonOutput(output), { results: [] });
+  for (const r of results) {
+    assert(blocks.find(b => b.id === r.id)!.text.includes(r.prefix + r.quote + r.suffix));
   }
-  for (const output of ['', '{', 'no JSON']) assert.equal(parseJsonOutput(output), null);
-  assert.deepEqual(parseJsonOutput('```\n{"a":1}\n```'), { a: 1 });
+  assert.throws(() => normalizeResults(null, blocks, palette));
+  assert.throws(() => normalizeResults({ results: 'invalid' }, blocks, palette));
+  assert.deepEqual(normalizeResults(parseJsonOutput('{"results":[]}'), blocks, palette), []);
+  for (const output of ['', '{', 'no JSON']) assert.throws(() => parseJsonOutput(output), SyntaxError);
   const prompt = buildUserPrompt('页面标题', palette, blocks);
-  assert(prompt.includes('[b1]'));
+  assert.deepEqual(JSON.parse(prompt).blocks, blocks);
   assert(prompt.includes(text));
   assert(prompt.includes('yellow'));
   assert(prompt.includes('页面标题'));
-  assert(prompt.includes('[b2]'));
+});
+
+await test('highlight selection keeps distinct short quotations without a page quota', () => {
+  const source = '模型输出是概率性的，同样输入，两次结果可能不同。评估必须容忍方差，用多次采样或足够多样本摊平噪声。';
+  const blocks = [{ id: 'b1', text: source }, { id: 'b2', text: '因此评估必须容忍方差。' }];
+  const item = { id: 'b1', worth: 1, color: 'yellow', importance: 3 };
+  for (const quote of ['概率模型', '。', source, source.slice(0, 41)]) {
+    assert.throws(() => normalizeResults({ results: [{ ...item, quote }] }, blocks, palette));
+  }
+  assert.throws(() => normalizeResults({ results: [{ ...item, id: 'b2', quote: blocks[1]!.text }] }, blocks, palette));
+  assert.throws(() => normalizeResults({ results: [{ ...item, id: 'b2', quote: '因此评估必须容忍方差' }] }, blocks, palette));
+  const selected = normalizeResults({ results: [
+    { ...item, quote: '概率性的' },
+    { ...item, quote: '模型输出是概率性的', importance: 2 },
+    { ...item, quote: '评估必须容忍方差', importance: 2 },
+    { ...item, id: 'b2', quote: '评估必须容忍方差' },
+  ] }, blocks, palette);
+  const ranked = rankQuotes(selected, blocks);
+  assert.deepEqual(ranked.map(r => [r.id, r.quote]), [['b1', '概率性的'], ['b2', '评估必须容忍方差']]);
+  const terms = ['任务完成率', '采纳率', '投诉率', '重试率', '会话深度', '响应延迟', '端到端延迟',
+    '用户访谈', '问题挖掘', '人工评测', '评测集污染', '固定样本', '提示词', '回归防线', '代表性输入'];
+  const glossary = [{ id: 'b1', text: terms.join('、') }];
+  const many = normalizeResults({ results: terms.map(quote => ({ ...item, quote })) }, glossary, palette);
+  assert.deepEqual(rankQuotes(many, glossary).map(s => s.quote).sort(), terms.slice().sort());
 });
 
 await test('budget, counters, rate limit and concurrency', async () => {
@@ -444,10 +467,10 @@ await test('real semaphore queue capacity, timeout, abort and release', async ()
 });
 
 await test('real HTTP permission, identity, scope, idempotence and unavailable providers', async t => {
-  const root = resolve('../meta/unit-check');
+  const root = resolve('../../meta/unit-check');
   await mkdir(root, { recursive: true });
   const dataDir = await mkdtemp(join(root, 'run-'));
-  const search = await readFile('../site/search/search_index.json');
+  const search = await readFile(process.env.AIPM_SEARCH_INDEX_FILE ?? '../../site/search/search_index.json');
   const staticServer = createServer((_request, response) => {
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(search);
@@ -925,7 +948,7 @@ await test('real HTTP permission, identity, scope, idempotence and unavailable p
       { ...palette[0]!, when: `${palette[0]!.when} ${i}` },
     ]);
     const entries = palettes.map(current => ({
-      key: `${page}\u0000${contentHash}\u0000auto\u0000${current[0]!.id}:${current[0]!.when}`,
+      key: highlightCacheKey({ page, title: 'RAG', palette: current, blocks, judge: 'auto' }, contentHash, h),
       expiresAt: 1,
       coverage: blocks.map(block => block.id),
       body: ruled.body,
@@ -942,6 +965,16 @@ await test('real HTTP permission, identity, scope, idempotence and unavailable p
     assert.equal(permanent.jevCalls.usedCount, 0);
     assert.equal(permanent.llmCalls.usedCount, 0);
     assert.equal(permanent.budget.spentUsd, 0);
+    const request = { page, title: 'RAG', palette: palettes[0]!, blocks, judge: 'auto' as const };
+    const sparse = await permanent.suggest({ ...request, density: 'sparse' }, 'cache-review');
+    assert(sparse.ok && sparse.body.cached);
+    assert.deepEqual(sparse.body.suggestions, []);
+    assert.deepEqual(sparse.body.degraded, ruled.body.degraded);
+    const otherModel = { llm, model: h.llmModel, cacheNamespace: 'alternate-service' };
+    const separate = await permanent.suggest(request, 'cache-review', undefined, otherModel);
+    assert(separate.ok && !separate.body.cached);
+    const personal = await permanent.suggest(request, 'cache-review', undefined, { ...otherModel, personal: true });
+    assert(personal.ok && !personal.body.cached);
     await permanent.flushCache();
     const persisted = JSON.parse(await readFile(cachePath, 'utf8')) as {
       entries: Array<Record<string, unknown>>;

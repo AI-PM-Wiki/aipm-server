@@ -77,10 +77,9 @@ export function looksLikeNavigation(text: string): boolean {
 /** 归一化后用于判重:去空白、全角转半角、转小写。 */
 export function dedupeKey(text: string): string {
   return text
-    .trim()
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/\s+/g, '')
-    .replace(/[　]/g, '');
+    .replace(/\s+/g, '');
 }
 
 export interface RuleContext {

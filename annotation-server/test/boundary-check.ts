@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { DailyBudget, DailyCounter } from '../src/budget.ts';
 import { JevJudge } from '../src/highlight/jev-provider.ts';
 import { JudgeError } from '../src/highlight/judge.ts';
-import { LlmJudge } from '../src/highlight/llm-provider.ts';
+import { LlmJudge, normalizeResults } from '../src/highlight/llm-provider.ts';
 
 let now = new Date('2026-10-05T23:59:59.999Z');
 const clock = () => now;
@@ -82,21 +82,9 @@ await assert.rejects(() => llmRateLimited.judge(request), (error: unknown) => {
   return assertCode(error, 'rate_limited') && error.retryAfterSec === 60;
 });
 
-let malformedCalls = 0;
-const llmMalformed = new LlmJudge({
-  apiKey: 'test-key',
-  model: 'test-model',
-  maxTokens: 128,
-  timeoutMs: 1000,
-  inputCostPerMtok: 1,
-  outputCostPerMtok: 1,
-  caller: async () => {
-    malformedCalls++;
-    return { parsed: { results: [] }, usage: { inputTokens: 3, outputTokens: 2 }, model: 'test-model' };
-  },
-});
-await assert.rejects(() => llmMalformed.judge(request), (error: unknown) => assertCode(error, 'shape'));
-assert.equal(malformedCalls, 2, '格式错误分支只按 provider 规则重试一次');
+assert.deepEqual(normalizeResults({ results: [] }, request.chunk.blocks, request.palette), []);
+assert.throws(() => normalizeResults({ results: [{}] }, request.chunk.blocks, request.palette),
+  (error: unknown) => assertCode(error, 'shape'));
 
 console.log(JSON.stringify({
   status: 'passed',
@@ -106,6 +94,6 @@ console.log(JSON.stringify({
     jevRateLimited: 'passed',
     jevMalformed: 'passed',
     llmRateLimited: 'passed',
-    llmMalformedRetry: 'passed',
+    llmEmptyAndMalformedResults: 'passed',
   },
 }, null, 2));

@@ -1,13 +1,9 @@
-# AI-PM Annotation Server
+# AI-PM 批注模块
 
 站内 wikiAgent 的操作记录、本人查询与用户许可规则参见 [操作记录与许可约定](docs/operation-record.md)。
 
-[AI-PM Wiki](https://aipm.ac) 的自建批注后端:GitHub OAuth 登录 + 公开/私有批注存储 + 智能高亮 judge。
-与 [aipm-agent-server](https://github.com/AI-PM-Wiki/aipm-agent-server)(文档问答后端)并列的第二个自建服务,
-在主仓库 [AI-PM-Wiki/AIPM](https://github.com/AI-PM-Wiki/AIPM) 里以子模块 `annotation-server/` 挂载。
-
-替代原先嵌入的 hypothes.is 客户端:批注数据存在本站自己的服务里,不再依赖第三方。
-主仓库 issue [#71](https://github.com/AI-PM-Wiki/AIPM/issues/71) 是这次替换的完整设计。
+本模块为 [AI-PM Server](../README.md) 提供 GitHub OAuth、公开与私有批注、评论、模型管理和智能高亮。
+完整站点从仓库根目录启动。以下模块级开发命令和独立服务配置用于单独调试批注功能。
 
 ## 批注的三态与数据边界
 
@@ -30,8 +26,7 @@
 - 他人读我的私有批注一律返回 **404 而不是 403** —— 不泄露「这里有一条你看不到的批注」。
 - **版主(`MODERATOR_LOGINS`)只多一项「删除公开批注」的能力**:不能读他人私有批注,
   也不能改写任何人的内容。治理能力与阅读权限是两回事。
-- **站长(`ADMIN_LOGINS`)只多一项「重新生成智能高亮」的能力**:跳过同页缓存重新判分。
-  它与版主是两份名单,互不蕴含。
+- 统一服务通过 `ADMIN_GITHUB_IDS` 识别站点管理员，可管理模型并重新生成智能高亮。版主与管理员分别配置。
 - 列表接口按登录身份过滤:未登录只能拿 `scope=public`,`scope=mine` 必须登录。
 
 ## 鉴权
@@ -131,12 +126,15 @@ GET    /api/annotations/export?page=<path>                # hypothes.is JSON 兼
 ```
 POST /api/highlight/suggest
   { page, title, palette:[{id,label,when}], blocks:[{id,text}], judge?:"auto"|"jev"|"llm",
-    refresh?:boolean }
+    density?:"sparse"|"balanced"|"detailed", refresh?:boolean }
 → { judge, fallbackFrom?, model?, suggestions[], degraded[], usage?, cached? }
 ```
 
-**不要求登录**(匿名也能用),靠限流与防滥用兜底。这个端点是整站唯一会花钱的匿名入口,
-所以护栏比问答服务更密:
+普通高亮允许匿名使用。请求中每个正文块都有唯一编号，正文空白连续时合并为一个空格。
+服务返回的每条建议包含 `id`、`quote`、`prefix`、`suffix`、`color`、`importance` 和 `worth`。
+同一个正文块可以有多条互不重叠的建议。每条引文逐字取自对应正文，前后文分别保留最多 32 个字符。
+服务按照重要性与价值选择重复引文中最有代表性的一处，并允许整篇文章没有建议。
+阅读密度默认为 `sparse`。模型给原文片段标记重要程度，精简显示 3，适中显示 2 和 3，详细显示 1 至 3。每个级别均可为空。
 
 - 每 IP 滑窗限流 + 并发信号量 + 排队 + 请求体上限与体读超时 + Origin 白名单
   (无 Origin 走 `X-API-Key`)+ `TRUST_PROXY` 取真实 IP;
@@ -145,49 +143,22 @@ POST /api/highlight/suggest
   两个 provider 各自的每日调用次数上限;每日预算(预占-结算,失败也把已产生的用量算进去);
   429 带 `Retry-After`(前端据此做按钮冷却);每次调用的 provider、块数、token、
   费用写进服务端日志便于对账;同页结果缓存(重复点击不重复计费)。
-- 结果**只作建议**:预览 + 单条采纳 + 全部采纳,不静默写入批注数据。
+- 服务返回建议，由本机浏览器决定如何展示和保存。
   **批注主功能(选中高亮、写批注)在任何情况下都不依赖 judge。**
 
 ### 重新生成(站长)
 
-同页缓存默认优先:这一页判过就摆那一份,连服务端都不再问 provider。要换一份就得
-显式要求 —— `refresh: true` 跳过缓存读、重新判分,并把新结果覆盖回同一格缓存。
-
-「这一页判过」有个前提:那一条记录得答得了这次请求。缓存键只有页面粒度,所以每条
-记录另带着**这一轮实际判过的块**(coverage)—— 请求里有一块不在覆盖面内,就按未命中
-处理,重新判一轮并把整页覆盖回去。没有覆盖面记录的旧记录按未命中处理。
-
-它是整站唯一会为同一页重复花钱的通路,所以单独设闸:**需登录,且 login 在
-`ADMIN_LOGINS` 里**(未登录 401、非站长 403)。前端对应的是面板页头那支笔 ——
-只有站长手上它才是一颗开关,其余人看到的是一枚静态图标。
-
-绕开的只有缓存那一层:限流、并发与日预算仍在它后面,一次重新生成照样计费。
-判分失败时旧缓存原样留着,下一位访客拿到的仍是那份可用结果。
+站点模型以页面、索引正文哈希、正文编号与文本、色板、模型服务和策略版本区分缓存。
+同一组引文可以切换密度，并发请求共享一次生成。个人模型仅在当前浏览器标签页复用最近一次的引文，费用单独统计。
+管理员发送 `refresh: true` 时跳过缓存读取，仍受并发、频率和预算限制。
+全部分片成功后才写入共享缓存，生成失败时保留已有记录。
 
 ### 两个 provider
 
-| | Jev(TypeSafe System One,主) | LLM(Anthropic,兜底) |
-|---|---|---|
-| 形态 | 类型化决策 API:`noul` / `choice` / `score` | 提示词进、结构化输出出 |
-| 批量 | 一次请求并行问 N 个独立问题,各回各的 key | 一次生成一段输出,自己组织结构 |
-| 置信度 | 原生 calibrated confidence(仅作诊断元数据)| 无(自报不可信 → 统一置 `null`) |
-| 门槛 | `worth` 概率 ≥ `HIGHLIGHT_WORTH_THRESHOLD` | 同左(自评 0..1) |
-| 失败模式 | 429、early access 可能拿不到 key | 超时、JSON 不合法、漏块 |
-
-「该不该高亮 / 用什么颜色 / 多重要」编码成批量 typed questions 再组装,与 LLM 那套是
-两套独立适配器;业务逻辑只认统一的 `Suggestion`。路由可配(`HIGHLIGHT_JUDGE_PRIMARY` /
-`_FALLBACK`),**实际生效的 provider 与回退来源在响应里可解释**(`judge` / `fallbackFrom`,
-前端建议条上标出模型 id)。
-
-**回退只对真失败发生**(超时、限流、HTTP 错误、形状不对、未配置),不按 provider 自报的
-confidence 回退。这条是 2026-09-22 按实测改的:原先「本片建议的平均 confidence < 0.6 就
-整片改问兜底」,而 Jev 的 confidence 取的是「颜色选择」与「重要度档位」两个答案里较小的
-那个 —— 重要度是 4 档量表、颜色是 5 选 1,原生置信度本就常落在 0.3–0.7(首页 32 块均值
-0.44、术语表 40 块均值 0.66,正好横跨 0.6)。结果是同一页时而用 Jev、时而整体回退到
-兜底模型(贵约 12 倍、慢 10–30 倍),而「这段值不值得高亮」这个真正的判断根本没参与
-这次决策。
-
-规则先跑:过短、纯符号、代码块、导航目录、重复标题在任何 provider 之前短路,不花 token。
+服务过滤过短、纯符号、代码、导航和重复内容后，默认由 LLM 提取引文。
+可用 `HIGHLIGHT_JUDGE_PRIMARY=jev` 为站点模型增加 Jev 候选评分。
+配置 `HIGHLIGHT_JUDGE_FALLBACK=llm` 时，若 Jev 评分失败，提取模型独立选取引文。
+最终短语必须通过原文匹配和 `HIGHLIGHT_WORTH_THRESHOLD` 校验。
 
 ## 开发
 
@@ -204,7 +175,8 @@ npm run dev           # tsx 直跑,读 .env
 
 `unit-check` 使用 Node.js 内置测试框架，覆盖配置、正文校验、回复归属、隐私导出、
 分块与规则、响应归一化、预算、限流和真实 HTTP 许可。索引来自主仓库构建产物
-`../site/search/search_index.json`，数据保存在主仓库忽略的 `meta/unit-check/` 中。
+`../../site/search/search_index.json`，也可以用 `AIPM_SEARCH_INDEX_FILE` 指定索引文件。
+数据保存在主仓库忽略的 `meta/unit-check/` 中。
 HTTP 权限检查通过服务自身的会话签发功能建立本地会话。
 缓存检查验证全部有效记录的读取、持久化和重启后的复用。
 
@@ -224,23 +196,15 @@ LLM 组要求 `AIPM_REAL_MODEL_API_KEY`、`AIPM_REAL_MODEL_BASE_URL`、
 
 - `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`:必填(本地开发可用 `DEV_AUTH_BYPASS`)。
   OAuth App 的回调地址必须与 `OAUTH_CALLBACK_URL` 完全一致。
-- `TYPESAFE_API_KEY`(主判分)/ `ANTHROPIC_API_KEY`(兜底判分):都可选。
-  **两个都没配时智能高亮返回 503 `highlight_not_configured`,批注主功能不受影响**
-  —— 这个码专门表示「运维没配好」,重试无意义,前端据此禁用按钮。
-  另一种 503 `highlight_unavailable` 表示判分片全挂了(暂时性),带 `Retry-After`,
-  前端按它冷却但保留按钮。
-- LLM 兜底的两种端点:
+- `TYPESAFE_API_KEY` 用于可选的 Jev 评分，`ANTHROPIC_API_KEY` 用于默认引文提取服务。
+  未配置引文提取模型时返回 503 `highlight_not_configured`，手动批注仍可使用。
+  模型服务临时不可用时返回 503 `highlight_unavailable`，可按 `Retry-After` 指定的时间重试。
+- LLM 提取支持两种端点。
   - 官方 `api.anthropic.com`(留空 `ANTHROPIC_BASE_URL`):走 `output_config.format`
     结构化输出,`HIGHLIGHT_LLM_MODE` 默认 `structured`。
-  - Anthropic 兼容端点(如 `https://api.deepseek.com/anthropic`):这类端点会
-    **静默忽略** `output_config.format`、回普通文本,结构化输出必然解析失败。
-    本服务自动切 `json` 模式(普通 `messages.create` + 追问约束 + 自己抠 JSON +
-    zod 归一)。显式把 `HIGHLIGHT_LLM_MODE` 写成 `structured` 又配第三方端点会
-    **启动即报错**,不留「配了却跑不通」的活口。
+  - Anthropic 兼容端点默认使用 `json` 模式，通过 `JSON.parse` 和 Zod 校验输出。
   - 走第三方时把 `LLM_INPUT_COST_PER_MTOK` / `LLM_OUTPUT_COST_PER_MTOK` 按它的
     价目表改,否则日预算护栏会算错账。
-- 只跑一家 provider(`HIGHLIGHT_JUDGE_FALLBACK=none`)时,主判分器任何一次超时/
-  429 都会整页 503。没有第二家兜底就不要设 `none`。
 - `JEV_INPUT_COST_PER_MTOK`:Jev 的公开费率 `$42/Btok = $0.042/Mtok`(输出免费,
   见 <https://docs.typesafe.ai/models.md>)。它进成本日志与日预算预占;填 0 会让
   金额护栏对 Jev 完全失效,只剩调用次数上限兜底。
@@ -261,7 +225,7 @@ LLM 组要求 `AIPM_REAL_MODEL_API_KEY`、`AIPM_REAL_MODEL_BASE_URL`、
   最长 654 块 / 29,639 字符,按两倍留冗余)。**片间并发不是性能优化而是可用性要求**:
   串行跑 17 片会超过 Cloudflare ~100s 的代理超时,而那几页正是抬上限要覆盖的对象。
 
-## 部署(与 agent-server 同拓扑,端口不同)
+## 单独调试批注模块
 
 1. `cp .env.example .env` 并填密钥。
 2. `.env` 里 **`HOST` 必须是容器内可绑定的地址**。`.env.example` 给的是
@@ -305,14 +269,5 @@ await fetch('http://127.0.0.1:8788/api/auth/dev', { method: 'POST' })
   隐私边界。`ADMIN_LOGINS` 只在智能高亮那条路上多一项重新生成。
 - `/healthz` 是监控端点,刻意不带 CORS 头(它是给探测用的,不该被页面脚本读)。
   真实登录走 `/api/auth/github/start` 的整页跳转,不受影响。
-- 智能高亮的同页缓存 key 是「页面 + 正文哈希 + judge + 色板版本」。页面正文没变
-  时同页各客户端共享缓存;前端给块的 id 取「文档里的位置序号」而非「入选块序号」,
-  各客户端的 id↔段落映射因此一致,缓存结果不会被错配到别的段落上。缓存写在
-  `DATA_DIR/highlight-cache.json`（永久保存、不限制条数、原子写入），
-  重启与重新部署都接着用 —— 一次判分的结果不该只有它自己那一轮进程受益。
-  键只有页面粒度,所以每条记录另带**这一轮实际判过的块**(coverage):请求里有一块
-  不在覆盖面内就按未命中处理,重新判一轮整页(前端把已经划过线的块从请求里去掉时
-  写出的一份子集,不会再把后来的整页请求挡在门外)。升级时不必手动清空缓存文件
-  —— 旧记录没有覆盖面,按未命中处理后由新的整页结果覆盖。
-  `refresh: true`(站长)跳过读缓存并覆盖同一格,所以「缓存优先」与「重新生成」
-  合起来正好是这份缓存的完整生命周期。
+- 独立模块使用 `DATA_DIR/highlight-cache.json` 保存分级引文，统一服务使用
+  `DATA_DIR/highlight-quotes.json`。重启后会校验正文与块编号，读取与当前模型匹配的缓存。
