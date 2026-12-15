@@ -13,7 +13,7 @@ export type JudgePrimary = JudgeName;
 export type JudgeFallback = JudgeName | 'none';
 
 /**
- * LLM 兜底的线上格式(与 highlight/llm-provider.ts 的 LlmWireMode 一致)。
+ * LLM 引文提取的线上格式(与 highlight/llm-provider.ts 的 LlmWireMode 一致)。
  * 这里单独声明是为了让 config.ts 不依赖具体 provider 实现,保持可单测的纯函数。
  */
 export type LlmWireMode = 'structured' | 'json';
@@ -21,10 +21,7 @@ export type LlmWireMode = 'structured' | 'json';
 export interface HighlightConfig {
   primary: JudgePrimary;
   fallback: JudgeFallback;
-  /**
-   * 组装的建议门槛,也是判分质量**唯一**的门槛:provider 给这段文字打的
-   * worth 低于它就不下发建议。回退不再看 provider 自报的 confidence。
-   */
+  /** 片段价值评分下限。 */
   worthThreshold: number;
 
   jevApiKey: string;
@@ -49,8 +46,6 @@ export interface HighlightConfig {
   chunkChars: number;
   /** 片间并发上限(片之间无依赖;串行会让长页撞代理超时)。 */
   chunkConcurrency: number;
-  /** 每页最多下发多少条建议(按 importance 排序截断)。 */
-  maxSuggestionsPerPage: number;
 
   /** 判分专属限流(匿名可用,比批注接口更严)。 */
   rateLimitMax: number;
@@ -183,8 +178,8 @@ const EnvSchema = z.object({
   INDEX_REFRESH_MS: z.coerce.number().int().min(10_000).default(1_800_000),
   INDEX_SAMPLE_CHARS: z.coerce.number().int().min(20).max(2_000).default(120),
 
-  HIGHLIGHT_JUDGE_PRIMARY: z.enum(['jev', 'llm']).default('jev'),
-  HIGHLIGHT_JUDGE_FALLBACK: z.enum(['jev', 'llm', 'none']).default('llm'),
+  HIGHLIGHT_JUDGE_PRIMARY: z.enum(['jev', 'llm']).default('llm'),
+  HIGHLIGHT_JUDGE_FALLBACK: z.enum(['llm', 'none']).default('none'),
   HIGHLIGHT_WORTH_THRESHOLD: z.coerce.number().min(0).max(1).default(0.5),
 
   TYPESAFE_API_KEY: z.string().default(''),
@@ -193,16 +188,14 @@ const EnvSchema = z.object({
   JEV_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(20_000),
 
   ANTHROPIC_API_KEY: z.string().default(''),
-  // 兜底判分的端点。留空 = 官方 api.anthropic.com。
+  // 引文提取端点。留空 = 官方 api.anthropic.com。
   // 指到 Anthropic 兼容端点(如 https://api.deepseek.com/anthropic)时必须走 json 模式:
   // 2026-09 实测这类端点会**静默忽略** output_config.format、回普通文本,
   // 结构化输出直接解析失败(报 "Failed to parse structured output")。
   ANTHROPIC_BASE_URL: z.string().default(''),
   // 不写就从 base URL 推断(官方 → structured,第三方 → json);
   // 显式写 structured 又配了第三方端点会启动即报错,不留「配了却跑不通」的活口。
-  HIGHLIGHT_LLM_MODE: z.enum(['structured', 'json']).optional(),
-  // LLM 兜底 judge 的模型:批量分类/抽取型判断,用便宜快速的 haiku 档;
-  // 想抬质量把它换成 claude-sonnet-5 / claude-opus-5 即可(计价见下两行)。
+  HIGHLIGHT_LLM_MODE: z.preprocess(mode => mode === '' ? undefined : mode, z.enum(['structured', 'json']).optional()),
   HIGHLIGHT_MODEL: z.string().min(1).default('claude-haiku-4-5'),
   HIGHLIGHT_MAX_TOKENS: z.coerce.number().int().min(256).max(64_000).default(8_000),
   HIGHLIGHT_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(600_000).default(60_000),
@@ -212,12 +205,11 @@ const EnvSchema = z.object({
   // 两个上限必须一起抬 —— 只抬块数会让字符数本就超限的页面从「被截断」变成「400」。
   HIGHLIGHT_MAX_BLOCKS: z.coerce.number().int().min(1).max(2_000).default(1_308),
   HIGHLIGHT_MAX_CHARS: z.coerce.number().int().min(200).max(400_000).default(60_000),
-  HIGHLIGHT_CHUNK_BLOCKS: z.coerce.number().int().min(1).max(500).default(40),
-  HIGHLIGHT_CHUNK_CHARS: z.coerce.number().int().min(200).max(200_000).default(8_000),
+  HIGHLIGHT_CHUNK_BLOCKS: z.coerce.number().int().min(1).max(2000).default(1308),
+  HIGHLIGHT_CHUNK_CHARS: z.coerce.number().int().min(200).max(200_000).default(60_000),
   // 片间并发:片之间没有依赖,但串行跑 17 片会让最长的几页超过 Cloudflare 的
   // ~100s 代理超时(524),而那几页恰恰是抬上限要覆盖的对象。
   HIGHLIGHT_CHUNK_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(4),
-  HIGHLIGHT_MAX_SUGGESTIONS: z.coerce.number().int().min(1).max(500).default(12),
 
   // 判分限流:匿名可用,按 IP;比批注接口严(一次判分 = 一次真金白银的模型调用)。
   HIGHLIGHT_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(10),
@@ -378,7 +370,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       chunkBlocks: e.HIGHLIGHT_CHUNK_BLOCKS,
       chunkChars: e.HIGHLIGHT_CHUNK_CHARS,
       chunkConcurrency: e.HIGHLIGHT_CHUNK_CONCURRENCY,
-      maxSuggestionsPerPage: e.HIGHLIGHT_MAX_SUGGESTIONS,
 
       rateLimitMax: e.HIGHLIGHT_RATE_LIMIT_MAX,
       rateLimitWindowMs: e.HIGHLIGHT_RATE_LIMIT_WINDOW_MS,

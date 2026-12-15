@@ -1,14 +1,3 @@
-/**
- * 判分的 provider 无关契约。
- *
- * 这里是整个高亮子系统**唯一**被业务逻辑认识的形状:`HighlightJudge.judge(chunk)`
- * 进,统一 `Suggestion[]` 出。两个 provider(Jev / LLM)的输入输出格式差异是本质的
- * ——Jev 是「一次批量问 N 个类型化问题、各回各的 key、答案自带 calibrated confidence」,
- * LLM 是「提示词进、自由文本出、自己解析并校验」——但那是两个适配器内部的事:
- * provider 独有字段(probabilities、legend、usage 明细)只留在 provider 内部与
- * 响应元数据里,绝不渗进业务逻辑。
- */
-
 export interface PaletteEntry {
   id: string;
   label: string;
@@ -28,6 +17,7 @@ export interface Chunk {
 }
 
 export type JudgeSource = 'rules' | 'jev' | 'llm';
+export type Density = 'sparse' | 'balanced' | 'detailed';
 
 /** 统一的判定结果。业务逻辑只看得懂这个。 */
 export interface Suggestion {
@@ -38,18 +28,16 @@ export interface Suggestion {
   color: string | null;
   /** 语义类别(短标签,用于图例与排序展示)。 */
   category: string;
-  /** 重要性 0..3,用于排序与每页建议数上限。 */
+  /** 重要性 0..3，用于选择最有代表性的引文。 */
   importance: number;
-  /**
-   * 原生 calibrated confidence;LLM 自报不可信,统一 null。
-   *
-   * **只作诊断元数据,不参与任何门槛**。它衡量的是 provider 对「选哪个颜色 / 几级
-   * 重要」这类附属问题的笃定程度,不是「这段值不值得高亮」的可靠度 —— 曾经拿它当
-   * 回退与组装的门槛,结果是颜色答得含糊的段落被整条丢掉、Jev 几乎全被判成不合格
-   * (详见 highlight/index.ts 的 judgeOneChunk)。
-   */
   confidence: number | null;
   source: JudgeSource;
+}
+
+export interface QuoteSuggestion extends Suggestion {
+  quote: string;
+  prefix: string;
+  suffix: string;
 }
 
 export interface JudgeUsage {
@@ -58,8 +46,8 @@ export interface JudgeUsage {
   costUsd?: number;
 }
 
-export interface JudgeOutcome {
-  suggestions: Suggestion[];
+export interface JudgeOutcome<T extends Suggestion = Suggestion> {
+  suggestions: T[];
   /** provider 报回的模型 id(如 jev-1.13.0 / claude-haiku-4-5)。 */
   model?: string;
   usage?: JudgeUsage;
@@ -71,6 +59,7 @@ export interface JudgeChunkRequest {
   palette: PaletteEntry[];
   chunk: Chunk;
   totalChunks: number;
+  hints?: Suggestion[];
   signal?: AbortSignal;
 }
 
@@ -94,11 +83,12 @@ export class JudgeError extends Error {
   }
 }
 
-export interface HighlightJudge {
+export interface HighlightJudge<T extends Suggestion = Suggestion> {
   readonly name: 'jev' | 'llm';
+  readonly cacheNamespace?: string;
   /** key / 依赖缺失时为 false → 编排器直接跳过并考虑回退。 */
   readonly available: boolean;
-  judge(request: JudgeChunkRequest): Promise<JudgeOutcome>;
+  judge(request: JudgeChunkRequest): Promise<JudgeOutcome<T>>;
 }
 
 /** 统一收敛:把任何 provider 的抛错都归成 JudgeError,便于回退判定。 */

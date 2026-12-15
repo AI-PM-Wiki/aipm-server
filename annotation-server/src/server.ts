@@ -11,6 +11,8 @@
  *   GET    /api/auth/me                       当前用户(未登录 401)
  *   POST   /api/auth/logout                   吊销会话
  *   POST   /api/auth/dev                      仅回环 + DEV_AUTH_BYPASS 时可用,直接发 token
+ *   GET    /api/me/annotations?kind=          本人的选区批注或整篇评论
+ *   GET    /api/me/replies                    本人在可读讨论中发表的回复
  *   GET    /api/annotations?page=&scope=      scope=public 匿名可读 / scope=mine 需登录
  *   POST   /api/annotations                   需登录;body.visibility: public|private
  *   POST   /api/annotations/:id/replies       需登录;任何能读到这条批注的人都能回
@@ -41,6 +43,7 @@ import { AuthService, sanitizeReturn } from './auth.ts';
 import { canonicalPage } from './index-store.ts';
 import type { IndexLike } from './index-store.ts';
 import { PageTextIndex } from './index-store.ts';
+import { libraryAction, ReadingLibrary } from './library.ts';
 import {
   appendReply,
   applyLike,
@@ -56,6 +59,8 @@ import {
   normalizeSelectors,
   normalizeStyle,
   normalizeVisibility,
+  personalDiscussions,
+  personalReplies,
   removeReply,
   toClientJson as serializeAnnotation,
   toHypothesisExport,
@@ -65,7 +70,9 @@ import { hashIp, SlidingWindowLimiter } from './rate-limit.ts';
 import { JevJudge } from './highlight/jev-provider.ts';
 import { LlmJudge } from './highlight/llm-provider.ts';
 import { HighlightService, normalizeJudgeBlocks, normalizePalette } from './highlight/index.ts';
-import type { HighlightRequest } from './highlight/index.ts';
+import type { HighlightRequest, HighlightModel } from './highlight/index.ts';
+import { PlatformError, type Platform, type ResolvedModel, type ScorerInput } from './platform.ts';
+import { priceVendors, quotePrices, unitPrice } from './model-pricing.ts';
 
 const CreateAnnotationSchema = z.object({
   requestId: z.string().min(8).max(128).regex(/^[A-Za-z0-9_-]+$/).optional(),
@@ -116,6 +123,7 @@ const SuggestSchema = z.object({
   palette: z.array(z.unknown()).default([]),
   blocks: z.array(z.unknown()).default([]),
   judge: z.enum(['auto', 'jev', 'llm']).default('auto'),
+  density: z.enum(['sparse', 'balanced', 'detailed']).default('sparse'),
   // 重新生成:跳过同页缓存重新判分。只有站长能开(见 handleSuggest)。
   refresh: z.boolean().default(false),
 });
@@ -127,10 +135,23 @@ interface ServerDeps {
   index: IndexLike;
   highlight: HighlightService;
   permitTtlMs?: number;
+  management?: {
+    platform: Platform;
+    adminIds: ReadonlySet<number>;
+    test(model: ResolvedModel | ScorerInput): Promise<void>;
+    highlight(model: ResolvedModel): { selection: HighlightModel; close(): void };
+  };
 }
 
 export function createApp(deps: ServerDeps) {
   const { config, store, auth, index, highlight } = deps;
+  const management = deps.management;
+  const administrator = (actor: Author) => management
+    ? management.adminIds.has(actor.githubId)
+    : isAdmin(actor, config.adminLogins);
+  const connectionTests = new SlidingWindowLimiter(6, 60_000);
+  const catalogRequests = new SlidingWindowLimiter(12, 60_000);
+  let library: ReadingLibrary | undefined;
   const limiter = new SlidingWindowLimiter(config.rateLimitMax, config.rateLimitWindowMs);
   // 每账号写入配额:批注是写入型接口,按账号计比按 IP 准(同一 NAT 后的人不互相挤)
   const writeQuota = new SlidingWindowLimiter(config.writeQuotaMax, config.writeQuotaWindowMs);
@@ -261,6 +282,7 @@ export function createApp(deps: ServerDeps) {
       req.destroy();
     }, config.bodyTimeoutMs);
     try {
+      req.setEncoding('utf8');
       for await (const chunk of req) {
         body += chunk;
         if (Buffer.byteLength(body) > config.bodyLimitBytes) {
@@ -896,7 +918,7 @@ export function createApp(deps: ServerDeps) {
         sendError(req, res, 401, 'login_required', '重新生成智能高亮需要登录', cors);
         return;
       }
-      if (!isAdmin(actor, config.adminLogins)) {
+      if (!administrator(actor)) {
         sendError(req, res, 403, 'forbidden', '只有站长可以重新生成智能高亮', cors);
         return;
       }
@@ -907,6 +929,7 @@ export function createApp(deps: ServerDeps) {
       palette: normalizePalette(parsed.data.palette),
       blocks: normalizeJudgeBlocks(parsed.data.blocks),
       judge: parsed.data.judge,
+      density: parsed.data.density,
       refresh: parsed.data.refresh,
     };
     const ipKey = hashIp(clientIp(req));
@@ -914,8 +937,12 @@ export function createApp(deps: ServerDeps) {
     res.once('close', () => {
       if (!res.writableEnded) controller.abort();
     });
-    const result = await highlight.suggest(request, ipKey, controller.signal);
+    const model = await management?.platform.resolve('highlight', req.headers);
+    const connection = model && management?.highlight(model);
+    const result = await highlight.suggest(request, ipKey, controller.signal, connection?.selection)
+      .finally(() => connection?.close());
     if (result.ok) {
+      if (model && result.body.cached) management?.platform.recordCache('highlight', model);
       writeJson(res, 200, result.body, cors);
       return;
     }
@@ -931,19 +958,23 @@ export function createApp(deps: ServerDeps) {
 
   const server = createServer((req, res) => {
     const rawUrl = req.url ?? '/';
-    const url = new URL(rawUrl, `http://${req.headers.host ?? 'localhost'}`);
+    const url = new URL(rawUrl, 'http://localhost');
     const path = url.pathname;
     const method = req.method ?? 'GET';
     const origin = req.headers.origin;
     const cors = corsHeadersFor(origin);
 
     const fail = (err: unknown) => {
+      if (err instanceof PlatformError && !res.headersSent) {
+        sendError(req, res, err.status, err.code, err.message, cors);
+        return;
+      }
       console.log(
         JSON.stringify({
           ts: new Date().toISOString(),
           event: 'handler_crash',
           path,
-          message: err instanceof Error ? err.message : String(err),
+          type: err instanceof Error ? err.name : 'unknown',
         }),
       );
       try {
@@ -965,11 +996,168 @@ export function createApp(deps: ServerDeps) {
         // 一个 status 0,排查时完全不指向这里
         headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
         // Authorization 与 X-API-Key 必须显式放行,否则跨源请求连预检都过不去
-        headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-Annotation-Permit';
+        headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-Annotation-Permit, X-Aipm-Highlight';
         headers['Access-Control-Max-Age'] = '86400';
       }
       res.writeHead(204, headers);
       res.end();
+      return;
+    }
+
+    if (path === '/api/me/library') {
+      const user = requireLogin(req, res, cors, authenticate(req, res, cors));
+      if (!user) return;
+      if (!limiter.tryAcquire(hashIp(clientIp(req)))) {
+        sendError(req, res, 429, 'rate_limited', '请求过于频繁，请稍后重试。', cors);
+        return;
+      }
+      void (async () => {
+        if (!library) {
+          library = new ReadingLibrary(config.dataDir);
+          server.once('close', () => library?.close());
+        }
+        if (method === 'GET') {
+          writeJson(res, 200, url.searchParams.has('saved')
+            ? { saved: library.saved(user.githubId) } : { items: library.list(user.githubId) }, cors);
+          return;
+        }
+        if (method !== 'POST') {
+          sendError(req, res, 405, 'method_not_allowed', '请求方式无效。', cors);
+          return;
+        }
+        const input = await readJson(req, res, cors);
+        if (res.headersSent || res.destroyed) return;
+        const parsed = libraryAction.safeParse(input);
+        if (!parsed.success) {
+          sendError(req, res, 400, 'invalid_library_action', '阅读记录参数无效。', cors);
+          return;
+        }
+        const action = parsed.data;
+        if ((action.action === 'read' || action.action === 'save') && !index.hasPage(action.page)) {
+          sendError(req, res, 404, 'unknown_article', '未找到这篇文章。', cors);
+          return;
+        }
+        if (auth.verify(bearerToken(req))?.githubId !== user.githubId) {
+          sendError(req, res, 401, 'login_required', '请重新登录。', cors);
+          return;
+        }
+        library.apply(user.githubId, action);
+        writeJson(res, 200, { ok: true }, cors);
+      })().catch(fail);
+      return;
+    }
+
+    if (method === 'GET' && (path === '/api/me/annotations' || path === '/api/me/replies')) {
+      const user = requireLogin(req, res, cors, authenticate(req, res, cors));
+      if (!user) return;
+      if (!limiter.tryAcquire(hashIp(clientIp(req)))) {
+        sendError(req, res, 429, 'rate_limited', '请求过于频繁', cors);
+        return;
+      }
+      if (path === '/api/me/replies') {
+        writeJson(res, 200, { replies: personalReplies(store.annotations, user) }, cors);
+        return;
+      }
+      const kinds = url.searchParams.getAll('kind');
+      const kind = kinds[0];
+      if (kinds.length > 1 || (kind !== undefined && kind !== 'annotation' && kind !== 'comment')) {
+        sendError(req, res, 400, 'invalid_kind', '请选择批注或评论。', cors);
+        return;
+      }
+      const annotations = kind === undefined
+        ? filterForScope(store.annotations, 'mine', user).map(record => toClientJson(record, user))
+        : personalDiscussions(store.annotations, user, kind);
+      writeJson(res, 200, { annotations }, cors);
+      return;
+    }
+
+    if (management && ['/api/models', '/api/models/test', '/api/models/discover', '/api/admin/config',
+        '/api/admin/prices', '/api/admin/prices/vendors'].includes(path)) {
+      const actor = authenticate(req, res, cors);
+      if (actor === 'rejected') return;
+      const { platform } = management;
+      if (path === '/api/models' && method === 'GET') {
+        writeJson(res, 200, platform.publicConfig(), cors);
+        return;
+      }
+      if (path === '/api/models/discover' && method === 'POST') {
+        if (!catalogRequests.tryAcquire(hashIp(clientIp(req)))) {
+          sendError(req, res, 429, 'rate_limited', '获取模型过于频繁，请稍后重试。', cors);
+          return;
+        }
+        void (async () => {
+          const input = await readJson(req, res, cors);
+          if (input === null) return;
+          const controller = new AbortController();
+          res.once('close', () => controller.abort());
+          const catalog = await platform.discover(input, !!actor && administrator(actor), controller.signal);
+          if (!res.destroyed) writeJson(res, 200, catalog, cors);
+        })().catch(fail);
+        return;
+      }
+      if (path === '/api/models/test' && method === 'POST') {
+        if (!connectionTests.tryAcquire(hashIp(clientIp(req)))) {
+          sendError(req, res, 429, 'rate_limited', '测试过于频繁，请稍后重试。', cors);
+          return;
+        }
+        void (async () => {
+          const input = await readJson(req, res, cors);
+          if (input === null) return;
+          const model = await platform.testModel(input, !!actor && administrator(actor));
+          try {
+            await management.test(model);
+          } catch (error) {
+            if (error instanceof PlatformError) throw error;
+            throw new PlatformError(502, 'connection_failed', '无法连接模型服务，请检查地址、密钥和模型名称。');
+          }
+          writeJson(res, 200, { ok: true, model: model.model }, cors);
+        })().catch(fail);
+        return;
+      }
+      if (path.startsWith('/api/admin/') && (method === 'GET' || method === 'POST')) {
+        const user = requireLogin(req, res, cors, actor);
+        if (!user) return;
+        if (!administrator(user)) {
+          sendError(req, res, 403, 'forbidden', '此操作需要管理员权限。', cors);
+          return;
+        }
+        if (path !== '/api/admin/config') {
+          if (!catalogRequests.tryAcquire(hashIp(clientIp(req)))) {
+            sendError(req, res, 429, 'rate_limited', '查询价格过于频繁，请稍后重试。', cors);
+            return;
+          }
+          if (path === '/api/admin/prices/vendors' && method === 'GET') {
+            const source = url.searchParams.get('source') === 'basellm' ? 'basellm' : 'modelsdev';
+            void priceVendors(source).then(vendors => writeJson(res, 200, { vendors }, cors)).catch(fail);
+            return;
+          }
+          if (path === '/api/admin/prices' && method === 'POST') {
+            void (async () => {
+              const input = await readJson(req, res, cors);
+              if (input === null) return;
+              const saved = z.object({ providerId: z.string().max(64) }).strict().safeParse(input);
+              const book = saved.success ? await platform.refreshPrices(saved.data.providerId) : await quotePrices(input);
+              const effectivePrices = book.rates.map(rate => ({ model: rate.model, ...unitPrice(rate, new Date(), 0) }));
+              writeJson(res, 200, { ...book, effectivePrices }, cors);
+            })().catch(fail);
+            return;
+          }
+          sendError(req, res, 405, 'method_not_allowed', '请求方式无效。', cors);
+          return;
+        }
+        if (method === 'GET') {
+          writeJson(res, 200, platform.adminConfig(), cors);
+          return;
+        }
+        void (async () => {
+          const input = await readJson(req, res, cors);
+          if (input === null) return;
+          const updated = await platform.update(input, user.login);
+          writeJson(res, 200, updated, cors);
+        })().catch(fail);
+        return;
+      }
+      sendError(req, res, 405, 'method_not_allowed', '请求方式无效。', cors);
       return;
     }
 
@@ -1104,7 +1292,7 @@ export function createApp(deps: ServerDeps) {
             {
               token: redeemed.token,
               user: redeemed.user,
-              admin: isAdmin(redeemed.user, config.adminLogins),
+              admin: administrator(redeemed.user),
             },
             cors,
           );
@@ -1126,7 +1314,7 @@ export function createApp(deps: ServerDeps) {
       void store
         .flush()
         .then(() =>
-          writeJson(res, 200, { ...session, admin: isAdmin(session.user, config.adminLogins) }, cors),
+          writeJson(res, 200, { ...session, admin: administrator(session.user) }, cors),
         );
       return;
     }
@@ -1138,7 +1326,7 @@ export function createApp(deps: ServerDeps) {
         sendError(req, res, 401, 'login_required', '未登录', cors);
         return;
       }
-      writeJson(res, 200, { user: actor, admin: isAdmin(actor, config.adminLogins) }, cors);
+      writeJson(res, 200, { user: actor, admin: administrator(actor) }, cors);
       return;
     }
 

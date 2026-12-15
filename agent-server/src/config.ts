@@ -51,7 +51,7 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(8787),
   // 绑定地址:默认仅回环 127.0.0.1(bare npm start 不暴露公网);公网暴露需显式 0.0.0.0。
   HOST: z.string().min(1).default('127.0.0.1'),
-  ANTHROPIC_API_KEY: z.string().min(1),
+  ANTHROPIC_API_KEY: z.string().default(''),
   ANTHROPIC_BASE_URL: z.string().url().optional(),
   SYSTEM_PROMPT_UPDATE: z.enum(['in-history', 'leading-only']).optional(),
   MODEL: z.string().min(1).default('claude-opus-5'),
@@ -95,7 +95,7 @@ const EnvSchema = z.object({
   // 时才读取 Fly-Client-IP / cf-connecting-ip 转发头;否则忽略转发头,防止
   // 伪造头绕过每 IP 限流。默认仅回环(含 IPv6 形态 ::ffff:127.0.0.1)。
   TRUSTED_PROXY_IPS: z.string().default('127.0.0.1,::1,::ffff:127.0.0.1'),
-  SCRATCH_DIR: z.string().min(1).default('/tmp/aipm-agent-scratch'),
+  SCRATCH_DIR: z.string().min(1).default('./data/assistant-workspace'),
   SUMMARY_MODEL: z.string().min(1).default('claude-haiku-4-5'),
   SUMMARY_CACHE_DIR: z.string().min(1).default('./data/summaries'),
   SUMMARY_MAX_CHARS: z.coerce.number().int().min(1000).max(400_000).default(120_000),
@@ -112,7 +112,7 @@ function parseBool(value: string): boolean {
   return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, managed = false): Config {
   const parsed = EnvSchema.safeParse(env);
   if (!parsed.success) {
     const problems = parsed.error.issues
@@ -121,6 +121,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`环境变量校验失败: ${problems}`);
   }
   const e = parsed.data;
+  if (!managed && !e.ANTHROPIC_API_KEY) throw new Error('缺少 ANTHROPIC_API_KEY');
   return {
     port: e.PORT,
     host: e.HOST,

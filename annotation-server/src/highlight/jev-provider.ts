@@ -1,5 +1,5 @@
 /**
- * Jev provider(TypeSafe System One,主判分器)。
+ * Jev provider(TypeSafe System One，用于候选内容评分)。
  *
  * 为什么是它:这是**类型化决策 API**,不是自由文本生成 —— 一次请求批量问 N 个
  * 独立问题(各回各的 key),`noul` 回概率、`choice` 回选项+分布+confidence、
@@ -24,6 +24,7 @@ import type {
   Suggestion,
 } from './judge.ts';
 import { JudgeError } from './judge.ts';
+import { providerEndpoint } from '../provider-url.ts';
 
 export interface JevProviderOptions {
   apiKey: string;
@@ -226,27 +227,24 @@ export class JevJudge implements HighlightJudge {
       questions,
     };
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.opts.timeoutMs);
-    const onExternalAbort = () => controller.abort();
-    request.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timeout = AbortSignal.timeout(this.opts.timeoutMs);
+    const signal = request.signal ? AbortSignal.any([timeout, request.signal]) : timeout;
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.opts.baseUrl}/v1/systemone`, {
+      const url = providerEndpoint({ protocol: 'jev', baseUrl: this.opts.baseUrl });
+      response = await this.fetchImpl(url.href, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.opts.apiKey}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
-        signal: controller.signal,
+        redirect: 'error',
+        signal,
       });
     } catch (err) {
-      if (controller.signal.aborted) throw new JudgeError('timeout', 'Jev 调用超时');
+      if (signal.aborted) throw new JudgeError('timeout', 'Jev 调用超时');
       throw new JudgeError('http', err instanceof Error ? err.message : 'Jev 请求失败');
-    } finally {
-      clearTimeout(timer);
-      request.signal?.removeEventListener('abort', onExternalAbort);
     }
 
     if (response.status === 429 || response.status === 529) {
@@ -258,16 +256,18 @@ export class JevJudge implements HighlightJudge {
       );
     }
     if (!response.ok) {
-      throw new JudgeError('http', `Jev HTTP ${response.status}`);
+      const denied = response.status === 401 || response.status === 403;
+      throw new JudgeError(denied ? 'jev_access_denied' : 'http', `Jev HTTP ${response.status}`);
     }
 
     let body: { model?: unknown; answers?: unknown; usage?: unknown };
     try {
       body = (await response.json()) as typeof body;
     } catch {
-      throw new JudgeError('shape', 'Jev 响应不是 JSON');
+      if (signal.aborted) throw new JudgeError('timeout', 'Jev 调用超时');
+      throw new JudgeError('shape', 'Jev 响应格式无效');
     }
-    const answers = body.answers;
+    const answers = body?.answers;
     if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) {
       throw new JudgeError('shape', 'Jev 响应缺少 answers');
     }
@@ -292,10 +292,10 @@ export class JevJudge implements HighlightJudge {
       const inputTokens = toNumber(u.input_tokens);
       const outputTokens = toNumber(u.output_tokens);
       const summarized: JudgeUsage = {};
-      if (inputTokens !== null) summarized.inputTokens = inputTokens;
-      if (outputTokens !== null) summarized.outputTokens = outputTokens;
+      if (inputTokens !== null && Number.isSafeInteger(inputTokens) && inputTokens >= 0) summarized.inputTokens = inputTokens;
+      if (outputTokens !== null && Number.isSafeInteger(outputTokens) && outputTokens >= 0) summarized.outputTokens = outputTokens;
       // 换算成实际消耗:输出免费,只算输入(见 inputCostPerMtok 的注释)
-      summarized.costUsd = ((inputTokens ?? 0) * this.opts.inputCostPerMtok) / 1_000_000;
+      summarized.costUsd = ((summarized.inputTokens ?? 0) * this.opts.inputCostPerMtok) / 1_000_000;
       outcome.usage = summarized;
     }
     return outcome;

@@ -1,7 +1,7 @@
-# AI-PM Agent Server
+# AI-PM 问答与总结模块
 
-[AI-PM Wiki](https://aipm.ac)的文档问答 Agent 后端。纯静态 wiki 之上的一层问答服务:
-BM25 站内检索 + Claude Agent SDK 驱动回答,SSE 流式输出。
+本模块为 [AI-PM Server](../README.md) 提供文档检索、联网查询、总结、问答和批注建议。
+站点部署、服务设置和用量统计由统一服务负责。以下模块级命令与配置用于独立调试。
 
 ## 架构
 
@@ -64,7 +64,7 @@ POST /api/chat ──► server.ts (node:http 路由/CORS/限流/并发)
 
 ## 全文 AI 总结
 
-`GET /api/summary?page=/ai/rag/` 返回同一份思维导图与 AI 精读，沿用 Origin、API Key、每 IP 限流及并发队列。请求仅包含文章路径，正文与章节锚点由服务端索引提供。全文读取支持超过 12,000 字符的文章；超过 `SUMMARY_MAX_CHARS` 时返回 422。
+`GET /api/summary?page=/ai/rag/` 返回快速摘要、思维导图与 AI 精读，沿用 Origin、API Key、每 IP 限流及并发队列。正文与章节锚点由服务端索引提供。超过 `SUMMARY_MAX_CHARS` 时返回 422。拓展阅读使用 `GET /api/related?page=/ai/rag/` 查询公开资料。
 
 首次访问并行请求两个生成任务，结果通过 Zod 校验，并核对全部引用锚点。两个任务共享 `DAILY_BUDGET_USD`，按照 `SUMMARY_INPUT_COST_PER_MTOK`、`SUMMARY_OUTPUT_COST_PER_MTOK` 预留费用，再按响应用量结算；上游费用未知时保留预留额度。`SUMMARY_MODEL` 缺省为 `claude-haiku-4-5`，修改模型时应同步配置费率。每个任务最多输出 `SUMMARY_MAX_TOKENS`，缺省为 6000，超时沿用 `MAX_RUN_MS`。
 
@@ -113,7 +113,7 @@ SSE 协议(事件流,15s 心跳注释行 `: ping`):
 | `sources` | `{query, results:[{title,url,snippet}]}` | 每次 search_wiki 返回 |
 | `summary` | `{summary: ArticleSummary, view: "mindmap" \| "reading"}` | 每次 show_article_summary 返回 |
 | `delta` | `{text}` 增量 | 回答 token 块 |
-| `done` | `{usage, costUsd, durationMs, numTurns}` | 终帧后关闭 |
+| `done` | `{usage, durationMs, numTurns}` | 统一服务返回输入、缓存读取、缓存写入与输出 Token 数。独立运行时另有 SDK 估算的 `costUsd`。 |
 | `error` | `{code: budget_exceeded\|max_turns\|model_error\|image_unsupported\|internal, message}` | 随后关闭 |
 
 ### 语境(`context`)

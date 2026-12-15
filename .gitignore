@@ -1,0 +1,6 @@
+/data/
+/meta/
+node_modules/
+.env
+.env.local
+*.log

@@ -1,0 +1,25 @@
+services:
+  aipm-server:
+    build: .
+    image: aipm-server:1.0.0
+    restart: unless-stopped
+    init: true
+    env_file: ${AIPM_ENV_FILE:-.env}
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8787"
+      DATA_DIR: /app/data
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data
+    stop_grace_period: 150s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "3.0"
+          memory: 2560M

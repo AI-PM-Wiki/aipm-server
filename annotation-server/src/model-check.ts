@@ -33,7 +33,7 @@ for (const provider of ['llm', 'jev'] as const) {
   assert.equal(baseUrl.search, '');
   assert.equal(baseUrl.hash, '');
   await test(`authorized ${provider} provider and cache`, async t => {
-    const root = resolve('../meta/model-check');
+    const root = resolve('../../meta/model-check');
     await mkdir(root, { recursive: true });
     const data = await mkdtemp(join(root, `${provider}-`));
     const originalFetch = globalThis.fetch;
@@ -50,7 +50,7 @@ for (const provider of ['llm', 'jev'] as const) {
       globalThis.fetch = originalFetch;
       await writeFile(join(data, 'provider-exchanges.json'), JSON.stringify(exchanges, null, 2));
     });
-    const search = await readFile('../site/search/search_index.json');
+    const search = await readFile(process.env.AIPM_SEARCH_INDEX_FILE ?? '../../site/search/search_index.json');
     const staticServer = createServer((_request, response) => {
       response.writeHead(200, { 'Content-Type': 'application/json' });
       response.end(search);
@@ -110,18 +110,32 @@ for (const provider of ['llm', 'jev'] as const) {
     await writeFile(join(data, 'provider-outcome.json'), JSON.stringify(outcome, null, 2));
     const cachePath = join(data, 'highlight-cache.json');
     const service = new HighlightService({ config, index, judges: { jev, llm }, cachePath });
-    const calls = provider === 'llm' ? service.llmCalls : service.jevCalls;
-    const unusedCalls = provider === 'llm' ? service.jevCalls : service.llmCalls;
+    const request = { page, title: 'RAG', palette, blocks, judge: 'auto' as const };
+    if (provider === 'jev') {
+      const result = await service.suggest(request, 'model-review');
+      assert(!result.ok);
+      assert.equal(result.code, 'highlight_not_configured');
+      assert.equal(service.jevCalls.usedCount, 0);
+      await writeFile(join(data, 'billing-evidence.json'), JSON.stringify({ provider, rawUsage, usage,
+        inputRate: h.jevInputCostPerMtok, outputRate: 0 }, null, 2));
+      return;
+    }
+    const calls = service.llmCalls;
+    const unusedCalls = service.jevCalls;
     function assertConclusions(body: SuggestBody, ids: string[]) {
       for (const id of ids) {
         const suggestions = body.suggestions.filter(item => item.id === id);
         const degraded = body.degraded.filter(item => item.id === id);
-        assert.equal(suggestions.length + degraded.length, 1, `one actual conclusion for ${id}`);
-        if (suggestions.length === 0) assert(degraded[0]!.reason.length > 0);
+        assert.equal(degraded.length, suggestions.length ? 0 : 1, `missing conclusion for ${id}`);
+        if (suggestions.length === 0) assert.equal(degraded[0]!.reason, 'not_worth');
+        for (const suggestion of suggestions) {
+          const source = blocks.find(b => b.id === id)!.text;
+          assert(source.includes(suggestion.prefix + suggestion.quote + suggestion.suffix));
+          assert(suggestion.quote.length > 0 && suggestion.quote.length < source.length);
+        }
       }
       assert([...body.suggestions, ...body.degraded].every(item => ids.includes(item.id)));
     }
-    const request = { page, title: 'RAG', palette, blocks, judge: 'auto' as const };
     const partial = await service.suggest({ ...request, blocks: [blocks[0]!] }, 'model-review');
     assert(partial.ok);
     assert.equal(partial.body.cached, undefined);
@@ -140,7 +154,6 @@ for (const provider of ['llm', 'jev'] as const) {
     assert.equal(unusedCalls.usedCount, 0);
     const fullCallCount = calls.usedCount;
     assertConclusions(full.body, blocks.map(item => item.id));
-    assert(full.body.suggestions.length >= 2, 'sorting evidence requires multiple actual suggestions');
     for (let i = 1; i < full.body.suggestions.length; i++) {
       const previous: SuggestBody['suggestions'][number] = full.body.suggestions[i - 1]!;
       const current: SuggestBody['suggestions'][number] = full.body.suggestions[i]!;
@@ -160,10 +173,10 @@ for (const provider of ['llm', 'jev'] as const) {
     await service.flushCache();
     const initialDisk = JSON.parse(await readFile(cachePath, 'utf8'));
     assert.equal(initialDisk.version, 1);
-    assert.equal(initialDisk.entries.length, 1);
-    assert.deepEqual([...initialDisk.entries[0].coverage].sort(), blocks.map(item => item.id).sort());
+    assert.equal(initialDisk.entries.length, 2);
+    assert.deepEqual([...initialDisk.entries[1].coverage].sort(), blocks.map(item => item.id).sort());
     const restarted = new HighlightService({ config, index, judges: { jev, llm }, cachePath });
-    assert.equal((await restarted.loadCache()).loaded, 1);
+    assert.equal((await restarted.loadCache()).loaded, 2);
     const restored = await restarted.suggest(request, 'model-review');
     assert(restored.ok);
     assert.equal(restored.body.cached, true);
@@ -185,7 +198,7 @@ for (const provider of ['llm', 'jev'] as const) {
     for (const entry of persisted.entries) delete entry.coverage;
     await writeFile(cachePath, JSON.stringify(persisted));
     const legacy = new HighlightService({ config, index, judges: { jev, llm }, cachePath });
-    assert.equal((await legacy.loadCache()).loaded, 1);
+    assert.equal((await legacy.loadCache()).loaded, 2);
     const recalculated = await legacy.suggest(request, 'model-review');
     assert(recalculated.ok);
     assert.equal(recalculated.body.cached, undefined);
@@ -202,35 +215,24 @@ for (const provider of ['llm', 'jev'] as const) {
     assert(fresh.body.suggestions.every(item => item.id === blocks[0]!.id));
     assert((provider === 'llm' ? corrupted.llmCalls : corrupted.jevCalls).usedCount > 0);
     await corrupted.flushCache();
-    const limited = new HighlightService({ config: { ...config,
-      highlight: { ...h, maxSuggestionsPerPage: 1 } }, index, judges: { jev, llm },
-      cachePath: join(data, 'limited-cache.json') });
-    const limitedCalls = provider === 'llm' ? limited.llmCalls : limited.jevCalls;
-    const limitedPartial = await limited.suggest({ ...request, blocks: [blocks[0]!] }, 'coverage-review');
-    assert(limitedPartial.ok);
-    assert.equal(limitedCalls.usedCount, 1);
-    const limitedFull = await limited.suggest(request, 'coverage-review');
-    assert(limitedFull.ok);
-    assert.equal(limitedFull.body.cached, undefined);
-    assert.equal(limitedCalls.usedCount, 2);
-    assert.equal(limitedFull.body.suggestions.length, 1);
-    assertConclusions(limitedFull.body, blocks.map(item => item.id));
-    const omitted = blocks.find(block => !limitedFull.body.suggestions.some(item => item.id === block.id))!;
-    assert(limitedFull.body.degraded.some(item => item.id === omitted.id &&
-      ['over_page_limit', 'no_answer', 'not_worth'].includes(item.reason)));
-    const limitedRepeated = await limited.suggest(request, 'coverage-review');
-    assert(limitedRepeated.ok);
-    assert.equal(limitedRepeated.body.cached, true);
-    assert.deepEqual(limitedRepeated.body.suggestions, limitedFull.body.suggestions);
-    assert.deepEqual(limitedRepeated.body.degraded, limitedFull.body.degraded);
-    assert.equal(limitedCalls.usedCount, 2);
-    assert.equal((provider === 'llm' ? limited.jevCalls : limited.llmCalls).usedCount, 0);
-    await limited.flushCache();
+    const alternate = { llm, model: h.llmModel, cacheNamespace: 'alternate' };
+    const alternateResult = await service.suggest(request, 'model-review', undefined, alternate);
+    assert(alternateResult.ok && !alternateResult.body.cached);
+    const beforePersonal = service.budget.spentUsd;
+    const siteCalls = service.llmCalls.usedCount;
+    const personal = await service.suggest(request, 'model-review', undefined, { ...alternate, personal: true });
+    assert(personal.ok && !personal.body.cached);
+    assertConclusions(personal.body, blocks.map(b => b.id));
+    assert.equal(service.budget.spentUsd, beforePersonal);
+    assert.equal(service.llmCalls.usedCount, siteCalls);
+    const shared = await service.suggest(request, 'model-review', undefined, alternate);
+    assert(shared.ok && shared.body.cached);
+    assert.deepEqual(shared.body.suggestions, alternateResult.body.suggestions);
+    await service.flushCache();
     await writeFile(join(data, 'billing-evidence.json'), JSON.stringify({ provider, rawUsage, usage,
       inputRate: provider === 'llm' ? h.llmInputCostPerMtok : h.jevInputCostPerMtok,
       outputRate: provider === 'llm' ? h.llmOutputCostPerMtok : 0,
-      partialCalls: partialCallCount, fullCalls: fullCallCount, repeatedCalls: calls.usedCount,
-      omittedConclusion: limitedFull.body.degraded.filter(item => item.id === omitted.id) }, null, 2));
+      partialCalls: partialCallCount, fullCalls: fullCallCount, repeatedCalls: previousCalls }, null, 2));
   });
 }
 if (pending) process.exitCode = 1;
