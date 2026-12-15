@@ -1,0 +1,13 @@
+{
+  "name": "aipm-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.12.0" },
+  "scripts": {
+    "setup": "npm --prefix agent-server ci && npm --prefix annotation-server ci && npm --prefix bridge ci",
+    "start": "node main.ts",
+    "typecheck": "npm --prefix agent-server run typecheck && npm --prefix annotation-server run typecheck && npm --prefix bridge run typecheck && agent-server/node_modules/.bin/tsc -p tsconfig.json",
+    "test": "node --test test/*.test.ts && npm --prefix bridge test && node agent-server/src/summary-concurrency-check.ts"
+  }
+}

@@ -1,0 +1,9 @@
+**/.git
+**/.env*
+**/node_modules
+**/data
+**/dist
+**/meta
+**/*.log
+**/*.key
+**/*.sqlite*

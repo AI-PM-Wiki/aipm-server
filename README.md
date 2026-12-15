@@ -1,0 +1,72 @@
+# AI-PM Server
+
+统一服务在一个进程中提供 GitHub 登录、批注、评论、智能高亮、文章总结、文档问答、联网查询和站点管理。服务入口是 `main.ts`。两个功能目录保留各自的类型检查、存储格式和独立测试入口。运行整个站点时只启动根目录服务。
+
+## 启动
+
+使用 Node.js 24.12 或更高版本，在仓库根目录执行以下命令。
+
+```bash
+npm run setup
+npm run typecheck
+npm test
+```
+
+参照 `.env.example` 配置 `.env`，填写 GitHub OAuth 应用的 Client ID、Client Secret 和授权回调地址。开发站点的 `SITE_BASE`、`RETURN_ORIGINS`、`ALLOWED_ORIGINS` 必须包含正确的端口。将 `SEARCH_INDEX_URL` 指向该站点的 `/search/search_index.json`。运行 `npm start` 后，访问 `/healthz` 可以查看索引状态。
+
+### 容器部署
+
+宿主机的 `data/` 目录需要允许容器内的 `node` 用户读写。配置文件默认使用 `.env`，可用 `AIPM_ENV_FILE` 指定路径。运行 `docker compose up -d --build`。容器端口只映射到宿主机回环地址。反向代理使用 `127.0.0.1:8787`，为助手保留 SSE 流式响应，禁用响应缓冲。启用代理 IP 识别时，按实际网桥网关设置 `TRUSTED_PROXY_IPS`，并由可信代理覆盖客户端 IP 请求头。
+
+### 数据迁移
+
+1. 记录当前生效的模型、服务地址、预算、OAuth 回调、代理与可信来源。停止批注写入，等待存储刷新，备份原批注数据目录和总结缓存卷。
+2. 将批注数据目录挂载到统一服务的 `/app/data`。服务直接读取 `store.json`，保留批注、评论、点赞、会话、请求记录和用户资料。单个目录只能有一个写入进程。
+3. 将旧问答服务的模型相关环境变量与批注服务的 GitHub 配置写入统一服务的环境文件。可用 `HIGHLIGHT_MODEL` 和 `SUMMARY_MODEL` 指定各自的初始模型。若原服务使用不同的接口或密钥，在用户中心添加服务并指定对应功能。配置首次保存后，管理页面负责后续变更。
+4. 保留原 GitHub 回调域名，将 API 路由指向统一服务。旧问答域名可以同时指向同一进程以兼容缓存页面。检查现有账号登录、私有批注隔离、公开评论和模型服务，再启用新站点资源。
+5. 新引文缓存与文章摘要按正文、生成策略和模型配置区分。此前的整段高亮和旧摘要不参与新结果生成。用户编辑过的本机批注仍然保留。
+
+## 管理
+
+点击批注面板头像，选择「站点管理」。`ADMIN_GITHUB_IDS` 接受逗号分隔的 GitHub 数字 ID，本站默认值为 `213062039`。权限由服务端根据有效会话校验。修改管理员名单需要重启进程。
+
+- **站点模型服务**支持 Anthropic Messages 与 OpenAI Chat Completions。服务地址需要使用公网 HTTPS。管理台显示实际请求地址、模型列表与密钥末尾标记。修改地址或协议需要重新输入密钥。测试连接会发出真实请求。
+- **功能配置**分别设置智能高亮、AI 总结和 AI 助手的默认模型。摘要、精读和导图可分别指定服务。个人选择优先于站点默认值，管理员可以按功能关闭模型选择或个人 API。
+- **智能高亮**逐字定位原文，由模型根据文章内容选择数量，允许整篇没有高亮。默认的精简模式只显示全文核心，适中加入关键条件，详细再补充需要回查的数字和例外。切换密度时复用同一次生成的引文。可启用一个 Jev 服务辅助评分，实际引文由文本模型提取。Jev 测试通过后再启用辅助评分。
+- **联网搜索**提供自动、始终联网和仅站内三种模式。默认查询论文与百科，设置 `TAVILY_API_KEY` 可使用通用网页检索。查询词取自站内公开内容。摘要的拓展阅读单独展示站外来源。
+- **用量管理**按 UTC 日期统计调用与费用。价格按每百万 Token 的美元单价配置，预估费用需要与服务商账单核对。每日预算为 0 时关闭金额限制。调用明细保留 30 天，页面显示最近 100 条。个人服务费用由用户自行承担。
+
+## 调用接口
+
+客户端通过 `GET /api/models` 查询各功能的站点默认模型、允许的选择方式和服务目录。使用默认模型时省略对应请求头。自选模型时，把 UTF-8 JSON 编码为无填充的 Base64URL 字符串，写入对应请求头。
+
+| 请求 | 模型选择请求头 | 主要参数 |
+| --- | --- | --- |
+| `POST /api/highlight/suggest` | `X-Aipm-Highlight` | `page`、`title`、`blocks`、`palette`、`density` |
+| `GET /api/summary` | `X-Aipm-Summary` | `page` |
+| `POST /api/chat` | `X-Aipm-Assistant`，可同时提供 `X-Aipm-Summary` | `message`、`page`、`webMode`、`summaryRevision` |
+| `GET /api/related` | 无 | `page` |
+
+站点选择包含 `providerId` 和 `model`。个人选择包含 `protocol`、`baseUrl`、`model` 和 `apiKey`。编码只用于传输，反向代理应禁用以上请求头和请求正文的日志。聊天可设置 `allowSummary: false` 停用本轮总结生成。联网模式 `auto`、`always`、`off` 分别表示按需检索、主动检索、仅使用站内资料。
+
+`GET /api/me/annotations` 使用当前用户的 Bearer 会话读取本人批注。`GET /api/admin/config` 和 `POST /api/admin/config` 要求管理员会话。保存时提交读取到的 `version`，版本冲突返回 409。修改后需要重新获取公开模型目录。使用 `POST /api/models/test` 进行真实连接测试，测试站点密钥要求管理员会话。
+
+## 数据与凭据
+
+站点配置使用 AES-256-GCM 加密，存放在 `data/platform/platform.sqlite`。首次启动可配置至少 32 字节的 `PLATFORM_ENCRYPTION_KEY` 并在独立的密钥管理服务中保存。未配置时生成本机 `data/platform/platform.key`，请将密钥与数据库分别备份。重启时需要相同的密钥。切勿提交或分享数据目录、密钥及环境文件。
+
+用户的个人模型名称和地址保存在本机，个人密钥只保存在当前标签页会话中。调用时由本站后端转发给指定的模型服务，管理台只统计匿名用量。服务地址解析、流式协议和测试细节见 [模型接口](bridge/README.md)。
+
+## 真实验收
+
+在 Wiki 工作树中启动 MkDocs，设置 `PREVIEW_SITE` 指向回环地址，默认端口为 8036。以下命令在后端目录运行，使用项目授权的测试配置。测试会调用真实模型并消耗配额。
+
+```bash
+node --env-file="$HOME/.config/ai-pm-wiki/test.env" --test test/platform-live.ts
+```
+
+验收会启动独立服务，验证站点配置、越权访问、个人服务、引文定位、并发总结、联网检索、后续问答、用量与重启。需要保留服务进行界面验收时，在 Wiki 工作树根目录执行下列命令。
+
+```bash
+node --env-file="$HOME/.config/ai-pm-wiki/test.env" aipm-server/preview.ts
+```
