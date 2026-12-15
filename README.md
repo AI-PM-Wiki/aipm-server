@@ -1,6 +1,34 @@
 # AI-PM Server
 
-统一服务在一个进程中提供 GitHub 登录、批注、评论、智能高亮、文章总结、文档问答、联网查询和站点管理。服务入口是 `main.ts`。两个功能目录保留各自的类型检查、存储格式和独立测试入口。运行整个站点时只启动根目录服务。
+[AI-PM Wiki](https://github.com/AI-PM-Wiki/AIPM/tree/dev) 的统一后端。运行根目录的 [main.ts](main.ts) 即可启动全部站点 API，默认监听 `127.0.0.1:8787`。本仓库保留了问答和批注两个原仓库的 Git 提交历史。所有模块都随本仓库检出。
+
+## 代码导航
+
+| 关注的功能 | 代码入口 |
+| --- | --- |
+| HTTP 路由、启动、索引加载、健康检查与关闭 | [main.ts](main.ts) |
+| AI 助手、文章总结、站内检索和联网查询 | [agent-server](agent-server/README.md) |
+| GitHub 登录、批注、评论、回复和个人书架 | [annotation-server](annotation-server/README.md) · [library.ts](annotation-server/src/library.ts) |
+| 智能高亮和引文评分 | [highlight](annotation-server/src/highlight) · [scoring.ts](scoring.ts) |
+| 模型选择、权限、密钥存储与费用统计 | [models.ts](models.ts) · [platform.ts](annotation-server/src/platform.ts) |
+| 自动获取模型和同步价格 | [model-catalog.ts](annotation-server/src/model-catalog.ts) · [model-pricing.ts](annotation-server/src/model-pricing.ts) |
+| Anthropic Messages 和 OpenAI Chat Completions 协议适配 | [bridge](bridge/README.md) |
+| 本地验证、真实服务验收 | [test](test) · [preview.ts](preview.ts) |
+| 容器部署与环境配置 | [Dockerfile](Dockerfile) · [docker-compose.yml](docker-compose.yml) · [.env.example](.env.example) |
+
+```mermaid
+flowchart TD
+    client["Wiki 前端 / API 客户端"] --> api["main.ts · 统一入口"]
+    api --> agent["agent-server · 问答与总结"]
+    api --> account["annotation-server · 账号、阅读与讨论"]
+    account --> highlight["智能高亮"]
+    agent --> models["models.ts · 模型调用"]
+    highlight --> models
+    account --> platform["platform.ts · 配置与用量"]
+    models --> platform
+    models --> bridge["bridge · 模型协议适配"]
+    bridge --> provider["模型服务"]
+```
 
 ## 启动
 
