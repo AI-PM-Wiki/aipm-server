@@ -17,7 +17,7 @@ try {
   const env = process.env;
   const model = {
     id: 'jev', protocol: 'jev', enabled: true, name: 'Jev', timeoutMs: 20_000,
-    models: [env.AIPM_REAL_JEV_MODEL], baseUrl: env.AIPM_REAL_JEV_BASE_URL,
+    models: [env.AIPM_REAL_JEV_MODEL], model: env.AIPM_REAL_JEV_MODEL, baseUrl: env.AIPM_REAL_JEV_BASE_URL,
     apiKey: env.AIPM_REAL_JEV_API_KEY, inputCostPerMtok: 0.042, outputCostPerMtok: 0,
   };
   assert(model.models[0] && model.apiKey && model.baseUrl, '缺少授权 Jev 测试配置');

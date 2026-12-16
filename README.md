@@ -60,9 +60,9 @@ npm test
 
 点击批注面板头像，选择「站点管理」。`ADMIN_GITHUB_IDS` 接受逗号分隔的 GitHub 数字 ID，本站默认值为 `213062039`。权限由服务端根据有效会话校验。修改管理员名单需要重启进程。
 
-- **站点模型服务**支持 Anthropic Messages 与 OpenAI Chat Completions。服务地址需要使用公网 HTTPS。管理台显示实际请求地址、模型列表与密钥末尾标记。修改地址或协议需要重新输入密钥。测试连接会发出真实请求。
+- **站点模型服务**支持 Anthropic Messages、OpenAI Chat Completions 与 Jev 评分。服务地址需要使用公网 HTTPS。管理台显示实际请求地址、模型列表与密钥末尾标记。修改地址或协议需要重新输入密钥。测试连接会发出真实请求。
 - **功能配置**分别设置智能高亮、AI 总结和 AI 助手的默认模型。摘要、精读和导图可分别指定服务。个人选择优先于站点默认值，管理员可以按功能关闭模型选择或个人 API。
-- **智能高亮**逐字定位原文，由模型根据文章内容选择数量，允许整篇没有高亮。默认的精简模式只显示全文核心，适中加入关键条件，详细再补充需要回查的数字和例外。切换密度时复用同一次生成的引文。可启用一个 Jev 服务辅助评分，实际引文由文本模型提取。Jev 测试通过后再启用辅助评分。
+- **智能高亮**逐字定位原文，由模型根据文章内容选择数量，允许整篇没有高亮。默认的精简模式只显示全文核心，适中加入关键条件，详细再补充需要回查的数字和例外。切换密度时复用同一次生成的引文。可启用多个 Jev 服务，每个服务可添加多个模型。在「功能配置」中选择一个辅助评分模型或关闭评分，实际引文由文本模型提取。
 - **联网搜索**提供自动、始终联网和仅站内三种模式。默认查询论文与百科，设置 `TAVILY_API_KEY` 可使用通用网页检索。查询词取自站内公开内容。摘要的拓展阅读单独展示站外来源。
 - **用量管理**按 UTC 日期统计调用与费用。站点服务按输入、输出每百万 Token 的美元单价估算费用，管理台测试连接也使用填写的费率。进行中的请求会预留金额。服务商返回用量后按实际 Token 结算，未发出或被明确拒绝的请求释放预留金额。响应中断且无法确定费用时，预留金额标记为待核对，重启后仍计入当日预算。最终费用以服务商账单为准。每日预算为 0 时关闭金额限制。调用明细保留 30 天，页面显示最近 100 条。个人服务费用由用户自行承担。
 
@@ -70,15 +70,17 @@ npm test
 
 在「站点模型服务」中点击「获取模型」可搜索并批量添加。启用「每天检查可用模型」后，服务启动时读取一次目录，此后每天检查。管理台列出尚未添加和目录中缺少的模型。只有管理员保存的模型可以供读者选择，目录变化不会更改默认模型。
 
-编辑服务时可以选择价格来源并预览。单独定价优先，其次使用指定来源的同名模型价格。未匹配的模型沿用服务输入和输出单价。手动单价支持单独指定缓存读写价格，留空时按输入单价计算。
+添加服务时选择「Nvc」或「Nvc Jev」可自动读取对应协议的公开目录。选择模型后自动预览渠道单价。公开目录仅说明服务列出了这些模型，使用密钥获取模型和测试连接可以核对账号权限。快捷选择列表按名称去重，保留当前选中的服务。同名服务可在用户中心的 AI 设置中区分。
+
+单独定价优先，其次使用指定来源的同名模型价格。参考目录会忽略输入、输出同时为零的套餐价格。未匹配的模型沿用服务输入和输出单价。手动单价支持单独指定缓存读写价格，留空时按输入单价计算。
 
 | 价格来源 | 计价规则 |
 | --- | --- |
 | DeepSeek 官网 | 读取分时输入、输出与缓存命中价格。按请求开始时间区分工作日高峰和低峰，周末和中国法定节假日使用低峰价格。节假日数据来自 `chinese-days`。 |
 | OpenRouter 官方目录 | 将每个 Token 的美元单价换算为每百万 Token，使用目录中的时段和长上下文分级。 |
-| New API 服务 | 读取同域 `/api/pricing` 的按量倍率，输入单价为 `model_ratio × 2`，输出单价为输入单价乘以 `completion_ratio`。单次计费、复杂计费表达式与账号分组优惠需另行核对。 |
-| BaseLLM | 使用 New API 预设同源的结构化厂商数据及美元汇率表。按厂商、完整 ID 和上下文区间匹配。 |
-| models.dev | 限定厂商和完整模型 ID，使用公开美元参考单价。 |
+| New API 服务 | 读取同域 `/api/pricing`。倍率计价时输入单价为 `model_ratio × 2`，输出单价为输入单价乘以 `completion_ratio`。支持标准 Token 公式、上下文两级定价、DeepSeek 的工作日高峰时段和 TypeSafe 的输入计费。特殊缓存时长、图片、按次费用和分组折扣需另行核对。 |
+| BaseLLM | 使用 New API 预设同源的结构化厂商数据及美元汇率表。按模型识别厂商，保留上下文区间。 |
+| models.dev | 按模型识别厂商，使用公开美元参考单价。存在多个无法区分的报价时，可手动指定厂商。 |
 
 公共价格目录缓存一小时。服务每小时检查一次更新时间，启用的价格来源满 24 小时后刷新。点击「同步价格」会立即重新请求来源。价格读取失败或已匹配模型缺失时保留上次有效记录并显示错误。价格同步不传模型密钥、文章、对话或批注。
 
@@ -103,8 +105,9 @@ npm test
 
 `GET /api/admin/config` 和 `POST /api/admin/config` 要求管理员会话。保存时提交读取到的 `version`，版本冲突返回 409。修改后需要重新获取公开模型目录。使用 `POST /api/models/test` 进行真实连接测试，测试站点密钥要求管理员会话。
 
-- `POST /api/models/discover` 传入 `protocol`、`baseUrl` 和 `apiKey`，返回模型条目和请求地址。管理员可传 `providerId` 使用站点凭据。附加 `cached: true` 可以使用近期自动获取的目录。目录查询不发起生成请求。
-- `POST /api/admin/prices` 传入 `baseUrl`、`models` 和 `priceSync` 预览价格，单独传入 `providerId` 则执行同步。`priceSync.source` 支持 `deepseek`、`openrouter`、`newapi`、`basellm`、`modelsdev`。后两者需要 `vendor`，使用 `GET /api/admin/prices/vendors?source=basellm` 或 `source=modelsdev` 查询。
+- 管理配置的 `scorer` 包含 `providerId` 和 `model`，传入 `null` 关闭辅助评分。省略该字段会保留当前选择。
+- `POST /api/models/discover` 传入 `protocol`、`baseUrl` 和 `apiKey`，返回模型条目和请求地址。管理员可用 `publicPricing: true` 替代密钥读取 New API 公开目录，或传 `providerId` 使用站点凭据。附加 `cached: true` 可以使用近期自动获取的目录。目录查询不发起生成请求。
+- `POST /api/admin/prices` 传入 `protocol`、`baseUrl`、`models` 和 `priceSync` 预览价格，单独传入 `providerId` 则执行同步。`priceSync.source` 支持 `deepseek`、`openrouter`、`newapi`、`basellm`、`modelsdev`。后两者可选填 `vendor` 限定厂商，使用 `GET /api/admin/prices/vendors?source=basellm` 或 `source=modelsdev` 查询。
 - `GET /api/me/library` 按当前会话返回文章记录，附加 `?saved=1` 仅返回收藏路径。`POST /api/me/library` 的 `action` 可以是 `read`、`save`、`unsave`、`remove`、`clear`。单篇操作需要 `page`，阅读与收藏需要 `title`，阅读还需要最高百分比 `progress`、当前位置比例 `position` 与浏览器的 `getTimezoneOffset()` 分钟数 `offset`。删除阅读记录保留收藏和批注。
 
 ## 数据与凭据
@@ -117,7 +120,7 @@ npm test
 
 ## 真实验收
 
-运行 `node --env-file="$HOME/.config/ai-pm-wiki/test.env" --test test/catalog-live.ts` 可使用已授权的 DeepSeek 测试服务检查模型目录、官方价格、分时计费、手动定价和持久化。该检查只查询模型目录和价格。
+运行 `node --env-file="$HOME/.config/ai-pm-wiki/test.env" --test test/catalog-live.ts` 可使用已授权的 DeepSeek 和 Jev 配置检查模型目录、价格及评分模型选择。该检查只查询模型目录和价格，Jev 凭据仅用于本机配置检查。
 
 在 Wiki 工作树中启动 MkDocs，设置 `PREVIEW_SITE` 指向回环地址，默认端口为 8036。以下命令在后端目录运行，使用项目授权的测试配置。测试会调用真实模型并消耗配额。
 

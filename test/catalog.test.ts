@@ -19,6 +19,8 @@ test('目录地址保留供应商前缀和版本，并与推理地址同源', ()
     'https://api.deepseek.com/v1/models');
   assert.equal(modelEndpoint({ protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1/messages' }).pathname,
     '/v1/models');
+  assert.equal(modelEndpoint({ protocol: 'jev', baseUrl: 'https://api.nvc.ac/v1/systemone' }).href,
+    'https://api.nvc.ac/v1/models');
   assert.throws(() => modelEndpoint({ protocol: 'openai', baseUrl: 'https://127.0.0.1' }));
 });
 

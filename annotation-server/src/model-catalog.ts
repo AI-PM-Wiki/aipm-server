@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { PlatformError } from './platform-error.ts';
 import { providerConnection, providerEndpoint, validateProviderUrl } from './provider-url.ts';
 
-type Credentials = { protocol: 'anthropic' | 'openai'; baseUrl: string; apiKey: string };
+type Credentials = { protocol: 'anthropic' | 'openai' | 'jev'; baseUrl: string; apiKey: string };
+export const isJev = (id: string) => /^(?:typesafe\/)?jev(?:[-_.]|$)/i.test(id);
 const modelId = z.string().trim().min(1).max(160).regex(/^[^\p{C}]+$/u);
 const label = z.string().trim().min(1).max(180).regex(/^[^\p{C}]+$/u);
 const modelEntry = z.object({
@@ -21,7 +22,7 @@ type CatalogModel = { id: string; name?: string; owner?: string };
 
 export function modelEndpoint(config: Pick<Credentials, 'protocol' | 'baseUrl'>) {
   const url = providerEndpoint(config);
-  url.pathname = url.pathname.replace(/\/(?:messages|chat\/completions)$/, '/models');
+  url.pathname = url.pathname.replace(/\/(?:messages|chat\/completions|systemone)$/, '/models');
   if (url.origin === 'https://api.deepseek.com' && url.pathname === '/anthropic/v1/models') {
     url.pathname = '/v1/models';
   }
@@ -62,6 +63,35 @@ export async function providerJson(url: URL, headers: Record<string, string>, si
   }
 }
 
+const pricingEntry = z.object({
+  model_name: modelId, supported_endpoint_types: z.array(z.string()).optional(),
+});
+
+export async function publicCatalog(config: Pick<Credentials, 'baseUrl' | 'protocol'>, cancelled?: AbortSignal) {
+  let url: URL;
+  try { url = new URL('/api/pricing', validateProviderUrl(config.baseUrl)); }
+  catch { throw new PlatformError(400, 'invalid_config', '需要公网 HTTPS 模型服务地址。'); }
+  const deadline = AbortSignal.timeout(15000);
+  const signal = cancelled ? AbortSignal.any([deadline, cancelled]) : deadline;
+  const models = new Set<string>();
+  try {
+    const page = list.parse(await providerJson(url, {}, signal));
+    for (const item of page.data) {
+      const entry = pricingEntry.safeParse(item);
+      if (!entry.success) continue;
+      const { model_name: id, supported_endpoint_types: protocols } = entry.data;
+      if (isJev(id) !== (config.protocol === 'jev')) continue;
+      if (config.protocol !== 'jev' && protocols?.length && !protocols.includes(config.protocol)) continue;
+      models.add(id);
+    }
+  } catch (error) {
+    if (error instanceof PlatformError) throw error;
+    throw new PlatformError(502, 'invalid_catalog', '无法读取此服务的 New API 公开目录。');
+  }
+  if (!models.size) throw new PlatformError(422, 'empty_catalog', '公开目录没有列出符合当前协议的模型。');
+  return { endpoint: url.href, models: [...models].sort().map(id => ({ id })) };
+}
+
 export function catalogPage(value: unknown, key: string) {
   const page = list.parse(value);
   const models: CatalogModel[] = [];
@@ -89,7 +119,7 @@ export async function discoverModels(config: Credentials, cancelled?: AbortSigna
   const endpoint = url.href;
   const deadline = AbortSignal.timeout(15_000);
   const signal = cancelled ? AbortSignal.any([deadline, cancelled]) : deadline;
-  const headers: Record<string, string> = config.protocol === 'openai' || url.origin === 'https://api.deepseek.com'
+  const headers: Record<string, string> = config.protocol !== 'anthropic' || url.origin === 'https://api.deepseek.com'
     ? { authorization: 'Bearer ' + config.apiKey }
     : { 'x-api-key': config.apiKey, 'anthropic-version': '2023-06-01' };
   const models = new Map<string, CatalogModel>();
@@ -97,7 +127,9 @@ export async function discoverModels(config: Credentials, cancelled?: AbortSigna
   try {
     while (true) {
       const page = catalogPage(await providerJson(url, headers, signal), config.apiKey);
-      for (const entry of page.models) models.set(entry.id, entry);
+      for (const entry of page.models) {
+        if (isJev(entry.id) === (config.protocol === 'jev')) models.set(entry.id, entry);
+      }
       if (!page.next) break;
       if (cursors.size >= 19 || cursors.has(page.next) || models.size >= 10000) {
         throw new PlatformError(502, 'invalid_pagination', '无法完整获取分页模型列表。');
@@ -110,6 +142,7 @@ export async function discoverModels(config: Credentials, cancelled?: AbortSigna
     if (deadline.aborted) throw new PlatformError(504, 'catalog_timeout', '获取模型超时，请稍后重试。');
     throw new PlatformError(502, 'invalid_catalog', '无法读取模型列表，请确认服务支持此协议的模型查询。');
   }
-  if (!models.size) throw new PlatformError(422, 'empty_catalog', '服务没有返回可用的文本模型。');
+  if (!models.size) throw new PlatformError(422, 'empty_catalog', config.protocol === 'jev'
+    ? '服务没有列出 Jev 模型，请核对访问权限或手动填写模型 ID。' : '服务没有返回可用的文本模型。');
   return { endpoint, models: [...models.values()].sort((a, b) => a.id.localeCompare(b.id)) };
 }

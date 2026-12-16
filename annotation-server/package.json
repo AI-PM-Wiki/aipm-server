@@ -22,6 +22,7 @@
     "cheerio": "^1.2.0",
     "chinese-days": "^2.0.0",
     "ipaddr.js": "^2.5.0",
+    "jsep": "^1.6.0",
     "zod": "^4.4.3"
   },
   "overrides": {
