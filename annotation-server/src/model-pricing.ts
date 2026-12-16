@@ -1,7 +1,8 @@
 import { load } from 'cheerio';
 import calendar from 'chinese-days';
 import { z } from 'zod';
-import { providerJson, readLimited } from './model-catalog.ts';
+import { isJev, providerJson, readLimited } from './model-catalog.ts';
+import { tieredPrice } from './new-api-tiers.ts';
 import { PlatformError } from './platform-error.ts';
 import { validateProviderUrl } from './provider-url.ts';
 
@@ -12,12 +13,13 @@ const unitSchema = z.object({
 });
 const model = z.string().trim().min(1).max(160).regex(/^[^\p{C}]+$/u);
 export const manualRate = unitSchema.extend({ model });
+const vendorId = z.string().regex(/^[\w.-]{1,96}$/);
 export const priceSettings = z.discriminatedUnion('source', [
   z.object({ source: z.literal('deepseek') }).strict(),
   z.object({ source: z.literal('openrouter') }).strict(),
   z.object({ source: z.literal('newapi') }).strict(),
-  z.object({ source: z.literal('modelsdev'), vendor: z.string().regex(/^[\w.-]{1,96}$/) }).strict(),
-  z.object({ source: z.literal('basellm'), vendor: z.string().regex(/^[\w.-]{1,96}$/) }).strict(),
+  z.object({ source: z.literal('modelsdev'), vendor: vendorId.optional() }).strict(),
+  z.object({ source: z.literal('basellm'), vendor: vendorId.optional() }).strict(),
 ]);
 const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
 const windowSchema = unitSchema.extend({
@@ -27,11 +29,13 @@ const windowSchema = unitSchema.extend({
   excludeChineseHolidays: z.boolean().optional(),
   minTokens: z.number().int().nonnegative().optional(),
 });
-const modelRate = manualRate.extend({ tiers: z.array(windowSchema).max(64).optional() });
+const modelRate = manualRate.extend({ tiers: z.array(windowSchema).max(64).optional(),
+  vendor: vendorId.optional(), sourceModel: model.optional() });
 export const bookSchema = z.object({
   updatedAt: z.iso.datetime(), rates: z.array(modelRate), missing: z.array(model),
 });
 const lookupSchema = z.object({
+  protocol: z.enum(['jev', 'openai', 'anthropic']).optional(),
   baseUrl: z.string().max(512), priceSync: priceSettings, models: z.array(model).min(1).max(100),
 });
 export type UnitPrice = z.infer<typeof unitSchema>;
@@ -39,6 +43,11 @@ export type ModelRate = z.infer<typeof modelRate>;
 export type PriceBook = z.infer<typeof bookSchema>;
 type Request = z.infer<typeof lookupSchema>;
 type Rates = Map<string, ModelRate>;
+
+export function hasQuote(rate: ModelRate, source: Request['priceSync']['source']) {
+  return rate.inputCostPerMtok > 0 || rate.outputCostPerMtok > 0 ||
+    (source === 'openrouter' && (rate.sourceModel ?? rate.model).endsWith(':free'));
+}
 
 export function unitPrice(rate: ModelRate, date: Date, tokens: number) {
   const day = weekdays[date.getUTCDay()]!;
@@ -149,15 +158,27 @@ export function openRouterPrices(body: unknown): Rates {
 const newApiEntry = z.object({
   model_name: model, quota_type: z.literal(0), model_ratio: amount, completion_ratio: amount,
   cache_ratio: amount.nullish(), create_cache_ratio: amount.nullish(),
-  billing_expr: z.literal('').nullish(),
+  billing_mode: z.string().nullish(), billing_expr: z.string().max(2048).nullish(),
+  billing_plugin_variants: z.array(z.object({
+    plugin_key: z.string(), billing_mode: z.string(), billing_expr: z.string().max(2048),
+  })).nullish(),
 });
 
-export function newApiPrices(body: unknown): Rates {
+export function newApiPrices(body: unknown, protocol?: Request['protocol']): Rates {
   const result: Rates = new Map();
   for (const value of dataList.parse(body).data) {
     const entry = newApiEntry.safeParse(value);
     if (!entry.success) continue;
     const item = entry.data;
+    const jev = protocol === 'jev';
+    if (isJev(item.model_name) !== jev) continue;
+    const rule = jev ? item.billing_plugin_variants?.find(v => v.plugin_key === 'typesafe') : item;
+    if (rule?.billing_mode === 'tiered_expr' && rule.billing_expr) {
+      const rate = modelRate.safeParse(tieredPrice(item.model_name, rule.billing_expr, jev));
+      if (rate.success) result.set(item.model_name, rate.data);
+      continue;
+    }
+    if (item.billing_expr || item.billing_mode === 'tiered_expr' || jev && item.billing_plugin_variants?.length) continue;
     const input = item.model_ratio * 2;
     const price = modelRate.safeParse({
       model: item.model_name, inputCostPerMtok: input, outputCostPerMtok: input * item.completion_ratio,
@@ -217,6 +238,43 @@ export function vendorPrices(data: unknown, id: string, exchange: Record<string,
   return result;
 }
 
+const families: [RegExp, string][] = [
+  [/^(?:gpt-|chatgpt-|o[134](?:-|$)|codex-)/, 'openai'], [/^claude-/, 'anthropic'],
+  [/^deepseek-/, 'deepseek'], [/^gemini-/, 'google'], [/^grok-/, 'xai'], [/^kimi-/, 'moonshotai'],
+  [/^qwen/, 'alibaba'], [/^mistral-/, 'mistral'], [/^glm-/, 'zai'], [/^minimax-/, 'minimax'],
+];
+
+function referencePrices(data: unknown, models: string[], selected?: string, exchange?: Record<string, number>): Rates {
+  if (!data || typeof data !== 'object') invalid();
+  const result: Rates = new Map();
+  const catalogs = new Map<string, Rates>();
+  if (selected) catalogs.set(selected, vendorPrices(data, selected, exchange));
+  for (const id of models) {
+    const slash = id.indexOf('/');
+    const prefix = slash > 0 ? id.slice(0, slash) : undefined;
+    const name = id.slice(slash + 1);
+    const owner = selected ?? prefix ?? families.find(([pattern]) => pattern.test(name.toLowerCase()))?.[1];
+    if (owner && (!vendorId.safeParse(owner).success || !Object.hasOwn(data, owner))) continue;
+    const candidates: ModelRate[] = [];
+    for (const key of owner ? [owner] : Object.keys(data)) {
+      if (!catalogs.has(key)) {
+        const entry = Reflect.get(data, key);
+        if (!vendorId.safeParse(key).success || !entry?.models || entry.subscription ||
+            !(Object.hasOwn(entry.models, id) || Object.hasOwn(entry.models, name))) continue;
+        catalogs.set(key, vendorPrices(data, key, exchange));
+      }
+      const rates = catalogs.get(key)!;
+      const price = rates.get(id) ?? (prefix === key ? rates.get(name) : undefined);
+      if (price && (price.inputCostPerMtok || price.outputCostPerMtok)) {
+        candidates.push({ ...price, vendor: key, sourceModel: price.model, model: id });
+      }
+      if (candidates.length > 1) break;
+    }
+    if (candidates.length === 1) result.set(id, candidates[0]!);
+  }
+  return result;
+}
+
 const urls = {
   deepseek: 'https://api-docs.deepseek.com/quick_start/pricing/',
   openrouter: 'https://openrouter.ai/api/v1/models',
@@ -258,23 +316,23 @@ export async function priceVendors(source: 'modelsdev' | 'basellm') {
   }).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function readPrices({ priceSync, baseUrl }: Request, force: boolean) {
+async function readPrices({ priceSync, baseUrl, protocol, models }: Request, force: boolean) {
   if (priceSync.source === 'newapi') {
     const url = new URL('/api/pricing', validateProviderUrl(baseUrl));
     const data = await providerJson(url, {}, AbortSignal.timeout(15000));
-    return { rates: newApiPrices(data), updatedAt: new Date().toISOString() };
+    return { rates: newApiPrices(data, protocol), updatedAt: new Date().toISOString() };
   }
   if (priceSync.source === 'basellm') {
     const [catalog, manifest] = await Promise.all([sourceData('basellm', force), sourceData('manifest', force)]);
     const { newapi } = z.object({ newapi: z.object({
       exchangeRates: z.record(z.string(), z.number().positive()),
     }) }).parse(manifest.data);
-    return { rates: vendorPrices(catalog.data, priceSync.vendor, newapi.exchangeRates), updatedAt: catalog.updatedAt };
+    return { rates: referencePrices(catalog.data, models, priceSync.vendor, newapi.exchangeRates), updatedAt: catalog.updatedAt };
   }
   const { data, updatedAt } = await sourceData(priceSync.source, force);
   const rates = priceSync.source === 'deepseek' ? deepSeekPrices(z.string().parse(data))
     : priceSync.source === 'openrouter' ? openRouterPrices(data)
-    : vendorPrices(data, priceSync.vendor);
+    : referencePrices(data, models, priceSync.vendor);
   return { rates, updatedAt };
 }
 
@@ -285,10 +343,24 @@ export async function quotePrices(input: unknown, force = false): Promise<PriceB
   catch { throw new PlatformError(400, 'invalid_config', '价格同步需要公网 HTTPS 模型服务地址。'); }
   try {
     const { rates, updatedAt } = await readPrices(result.data, force);
-    if (!rates.size) invalid();
+    const source = result.data.priceSync.source;
     const ids = [...new Set(result.data.models)];
-    return bookSchema.parse({ updatedAt, rates: ids.flatMap(id => rates.get(id) ?? []),
-      missing: ids.filter(id => !rates.has(id)) });
+    const matched: ModelRate[] = [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      let rate = rates.get(id);
+      if (!rate && source === 'openrouter' && !id.includes('/')) {
+        const candidates = [...rates.values()].filter(r => r.model.endsWith('/' + id));
+        if (candidates.length === 1) rate = candidates[0];
+      }
+      if (!rate && source === 'deepseek' && id.startsWith('deepseek/')) rate = rates.get(id.slice(9));
+      if (!rate || !hasQuote(rate, source)) {
+        missing.push(id);
+      } else {
+        matched.push(rate.model === id ? rate : { ...rate, model: id, sourceModel: rate.model });
+      }
+    }
+    return bookSchema.parse({ updatedAt, rates: matched, missing });
   } catch (error) {
     if (error instanceof PlatformError) throw error;
     throw new PlatformError(502, 'price_source', '价格读取失败，请检查服务地址和返回格式。');

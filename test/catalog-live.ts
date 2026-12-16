@@ -33,6 +33,10 @@ test('OpenRouter 官方目录提供计价数据', async () => {
   const book = await quotePrices({ baseUrl: 'https://openrouter.ai/api/v1',
     priceSync: { source: 'openrouter' }, models: ['openai/gpt-4o', 'openai/gpt-4o-mini'] });
   assert(book.rates.length > 0 && book.rates.every(rate => rate.inputCostPerMtok > 0));
+  const short = await quotePrices({ baseUrl: 'https://openrouter.ai/api/v1',
+    priceSync: { source: 'openrouter' }, models: ['gpt-4o'] });
+  assert.equal(short.rates[0]?.sourceModel, 'openai/gpt-4o');
+  assert.equal(short.rates[0]?.model, 'gpt-4o');
 });
 
 test('models.dev 只使用指定厂商的同名模型', async () => {
@@ -52,6 +56,101 @@ test('BaseLLM 使用 New API 同源的厂商价格和汇率，区分高峰时段
   assert.equal(book.rates.length, 1);
   const rate = book.rates[0]!;
   assert(unitPrice(rate, new Date('2026-12-15T06:30:00Z'), 1000).inputCostPerMtok > rate.inputCostPerMtok);
+});
+
+for (const source of ['modelsdev', 'basellm']) {
+  test(source + ' 在同一服务中按模型识别厂商', async () => {
+    const models = ['claude-opus-4-7', 'openai/gpt-4o', 'deepseek-flash'];
+    const book = await quotePrices({ baseUrl: 'https://api.nvc.ac', priceSync: { source }, models });
+    assert.deepEqual(book.rates.map(r => r.model), models);
+    assert.deepEqual(book.rates.map(r => r.vendor), ['anthropic', 'openai', 'deepseek']);
+    assert(book.rates.every(rate => rate.inputCostPerMtok > 0 && rate.outputCostPerMtok > 0));
+  });
+}
+
+test('Nvc 目录区分倍率、分级价格与 TypeSafe 评分价格', async () => {
+  const input = { baseUrl: 'https://api.nvc.ac', priceSync: { source: 'newapi' } };
+  const book = await quotePrices({ ...input,
+    models: ['deepseek-v4.1-flash', 'claude-opus-4-7', 'gpt-6-sol', 'deepseek-v4-pro', 'jev-1.14'] });
+  assert.deepEqual(book.missing, ['jev-1.14']);
+  assert.deepEqual(book.rates.map(r => r.inputCostPerMtok), [0.04, 5, 2, 0.66]);
+  assert.equal(book.rates[0]?.outputCostPerMtok, 0.16);
+  assert.equal(unitPrice(book.rates[3]!, new Date('2026-12-15T06:30:00Z'), 1000).inputCostPerMtok, 1.32);
+  assert.equal(unitPrice(book.rates[2]!, new Date(), 272001).inputCostPerMtok, 4);
+  const jev = await quotePrices({ ...input, protocol: 'jev', models: ['jev-1.14'] });
+  assert.equal(jev.rates[0]?.inputCostPerMtok, 0.042);
+  assert.equal(jev.rates[0]?.outputCostPerMtok, 0);
+});
+
+test('管理员可从 Nvc 公开目录读取 Jev 型号与价格，无需提交密钥', async () => {
+  const policy = { providerId: '', model: '', allowSelection: false, allowPersonal: false };
+  mkdirSync('meta/platform-tests', { recursive: true });
+  const platform = new Platform({ dataDir: mkdtempSync('meta/platform-tests/catalog-'),
+    seed: { providers: [], features: { assistant: policy, highlight: policy, summary: policy } } });
+  try {
+    const request = { protocol: 'jev', baseUrl: 'https://api.nvc.ac', publicPricing: true };
+    await assert.rejects(platform.discover(request, false), { code: 'forbidden' });
+    const result = await platform.discover(request, true);
+    assert(result.models.some(entry => entry.id === 'jev-1.14'));
+    assert(!result.models.some(entry => entry.id === 'deepseek-v4.1-flash'));
+    assert.deepEqual(platform.adminConfig().providers, []);
+  } finally { platform.close(); }
+});
+
+test('models.dev 的套餐零价不作为按量单价', async () => {
+  const book = await quotePrices({ baseUrl: 'https://api.nvc.ac', priceSync: { source: 'modelsdev',
+    vendor: 'volcengine-coding-plan' }, models: ['deepseek-v4.1-flash'] });
+  assert.deepEqual(book.missing, ['deepseek-v4.1-flash']);
+  assert.equal(book.rates.length, 0);
+});
+
+test('Jev 服务与模型可独立选择、切换和关闭，重启后保留选择', async () => {
+  const { AIPM_REAL_JEV_API_KEY: apiKey, AIPM_REAL_JEV_BASE_URL: baseUrl, AIPM_REAL_JEV_MODEL: model } = process.env;
+  assert(apiKey && baseUrl && model);
+  const service = { id: 'jev', name: 'TypeSafe', protocol: 'jev' as const, apiKey, baseUrl, enabled: true,
+    models: [model, 'jev-latest'], inputCostPerMtok: 0.042, outputCostPerMtok: 0, timeoutMs: 20000 };
+  const policy = { providerId: '', model: '', allowSelection: true, allowPersonal: true };
+  const seed = { providers: [service], features: { assistant: policy, highlight: policy, summary: policy } };
+  mkdirSync('meta/platform-tests', { recursive: true });
+  const options = { dataDir: mkdtempSync('meta/platform-tests/scoring-'), seed };
+  const platform = new Platform(options);
+  try {
+    const original = platform.publicConfig().scorerRevision;
+    assert(original);
+    const edit = platform.adminConfig();
+    const second = { ...service, id: 'latest', models: ['jev-latest', model],
+      manualPrices: [{ model, inputCostPerMtok: 0.05, outputCostPerMtok: 0 }] };
+    const config = await platform.update({ ...edit, providers: [...edit.providers, second] }, 'system');
+    assert.equal(platform.publicConfig().scorerRevision, original);
+    await platform.update({ ...config, scorer: { providerId: second.id, model } }, 'system');
+    assert.equal(platform.scorer()?.id, second.id);
+    assert.equal(platform.scorer()?.model, model);
+    assert.equal(platform.scorer()?.inputCostPerMtok, 0.05);
+    assert.notEqual(platform.publicConfig().scorerRevision, original);
+    assert.deepEqual(platform.publicConfig().providers, []);
+    assert.equal((await platform.testModel({ providerId: second.id, model }, true)).inputCostPerMtok, 0.05);
+    const draft = { billing: 'site', providerId: second.id, model, timeoutMs: 20000,
+      inputCostPerMtok: 0.042, outputCostPerMtok: 0, protocol: 'jev', baseUrl, apiKey };
+    await assert.rejects(platform.testModel(draft, false), { code: 'forbidden' });
+    assert.equal((await platform.testModel(draft, true)).protocol, 'jev');
+    const revision = platform.publicConfig().scorerRevision;
+    const changed = await platform.update({ ...platform.adminConfig(),
+      scorer: { providerId: second.id, model: 'jev-latest' } }, 'system');
+    assert.notEqual(platform.publicConfig().scorerRevision, revision);
+    assert.equal(platform.scorer()?.model, 'jev-latest');
+    assert.equal(platform.scorer()?.inputCostPerMtok, 0.042);
+    assert.equal(changed.scorer?.model, 'jev-latest');
+    await assert.rejects(platform.update({ ...platform.adminConfig(), providers: edit.providers }, 'system'),
+      { code: 'invalid_config' });
+  } finally { platform.close(); }
+  const reopened = new Platform(options);
+  try {
+    assert.equal(reopened.scorer()?.id, 'latest');
+    assert.equal(reopened.scorer()?.model, 'jev-latest');
+    const config = await reopened.update({ ...reopened.adminConfig(), scorer: null }, 'system');
+    assert.equal(reopened.scorer(), undefined);
+    assert.equal(config.providers.length, 2);
+  } finally { reopened.close(); }
 });
 
 test('站点模型发现、同步价格与手动单价经重启仍然有效', async () => {

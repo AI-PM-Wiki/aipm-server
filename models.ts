@@ -26,10 +26,11 @@ export function initialModels(config: Config, annotations: HighlightConfig): Pla
     providers.push({
       id: 'default', name: new URL(baseUrl).hostname, baseUrl, models,
       priceSync: origin === 'https://api.deepseek.com' ? { source: 'deepseek' }
+        : origin === 'https://api.nvc.ac' ? { source: 'newapi' }
         : origin === 'https://openrouter.ai' ? { source: 'openrouter' }
         : origin === 'https://api.anthropic.com' ? { source: 'basellm', vendor: 'anthropic' } : undefined,
       protocol: 'anthropic', apiKey: config.anthropicApiKey, enabled: true,
-      autoDiscover: ['https://api.deepseek.com', 'https://api.anthropic.com', 'https://openrouter.ai'].includes(origin),
+      autoDiscover: ['https://api.deepseek.com', 'https://api.anthropic.com', 'https://openrouter.ai', 'https://api.nvc.ac'].includes(origin),
       inputCostPerMtok: config.summary.inputCostPerMtok, outputCostPerMtok: config.summary.outputCostPerMtok,
       timeoutMs: Math.min(180_000, config.maxRunMs),
     });
@@ -37,6 +38,7 @@ export function initialModels(config: Config, annotations: HighlightConfig): Pla
   if (h.jevApiKey) providers.push({
     id: 'jev', name: 'TypeSafe Jev', baseUrl: h.jevBaseUrl, models: [h.jevModel],
     protocol: 'jev', apiKey: h.jevApiKey, enabled: h.primary === 'jev', inputCostPerMtok: h.jevInputCostPerMtok,
+    ...(new URL(h.jevBaseUrl).origin === 'https://api.nvc.ac' && { priceSync: { source: 'newapi' }, autoDiscover: true }),
     outputCostPerMtok: 0, timeoutMs: h.jevTimeoutMs,
   });
   const choose = (model: string) => ({

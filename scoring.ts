@@ -3,7 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 import { isIP } from 'node:net';
 import { RequestMeter } from './bridge/index.ts';
-import { PlatformError, type Platform, type ProviderInput } from './annotation-server/src/platform.ts';
+import { PlatformError, type Platform, type ScorerInput } from './annotation-server/src/platform.ts';
 import { providerEndpoint, resolveProviderAddress, validateProviderUrl } from './annotation-server/src/provider-url.ts';
 import { JevJudge, buildQuestions, buildState } from './annotation-server/src/highlight/jev-provider.ts';
 import { JudgeError, type HighlightJudge } from './annotation-server/src/highlight/judge.ts';
@@ -56,12 +56,12 @@ async function sendScore(meter: RequestMeter, input: Parameters<typeof fetch>[0]
   return new Response(Buffer.concat(parts), { status });
 }
 
-export function createScorer(model: ProviderInput, platform: Platform, feature: 'test' | 'highlight' = 'highlight'): HighlightJudge {
-  if (model.protocol !== 'jev' || !model.models[0]) {
+export function createScorer(model: ScorerInput, platform: Platform, feature: 'test' | 'highlight' = 'highlight'): HighlightJudge {
+  if (model.protocol !== 'jev' || !model.models.includes(model.model)) {
     throw new PlatformError(400, 'invalid_config', '候选评分需要指定 Jev 服务及模型名称。');
   }
   const baseUrl = providerEndpoint(model).href;
-  const name = model.models[0];
+  const name = model.model;
   const cacheNamespace = platform.providerRevision(model);
   const selected = { ...model, providerId: model.id, protocol: 'jev' as const, model: name, personal: false, cacheNamespace };
   return {
@@ -70,6 +70,7 @@ export function createScorer(model: ProviderInput, platform: Platform, feature: 
       const meter = new RequestMeter();
       const scorer = new JevJudge({
         baseUrl, apiKey: model.apiKey, model: name, inputCostPerMtok: model.inputCostPerMtok,
+        outputCostPerMtok: model.outputCostPerMtok,
         timeoutMs: model.timeoutMs, fetchImpl: (url, init) => sendScore(meter, url, init),
       });
       const { blocks } = input.chunk;
@@ -96,7 +97,7 @@ export function createScorer(model: ProviderInput, platform: Platform, feature: 
   };
 }
 
-export async function testScorer(model: ProviderInput, platform: Platform): Promise<void> {
+export async function testScorer(model: ScorerInput, platform: Platform): Promise<void> {
   const scorer = createScorer(model, platform, 'test');
   try {
     await scorer.judge({
